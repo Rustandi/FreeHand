@@ -30,7 +30,6 @@ dependencies = [
     "prompt_toolkit>=3.0.43",
     "rich>=13.7",
     "anthropic>=1.13,<2",
-    "claude-agent-sdk>=0.2.201,<0.3",
     "pillow>=13.0.0; python_version >= '3.11'",
 ]
 
@@ -43,8 +42,7 @@ freehand = "freehand.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyflakes>=3"]
-# Now a default dependency; the empty extra keeps existing `freehand-ai[claude-agent]` installs working.
-claude-agent = []
+claude-agent = ["claude-agent-sdk>=0.2.201,<0.3"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
 

@@ -5,10 +5,10 @@ This experimental provider uses the installed `claude` binary through the Claude
 
 Install Claude Code 2.1.248 or newer. Freehand requires a version that treats replayed text literally instead of
 expanding file mentions or running slash commands. Sign in through Claude Code, not through Freehand.
-The SDK is installed with Freehand by default. From this checkout:
+From this checkout:
 
 ```sh
-uv tool install .
+uv tool install '.[claude-agent]'
 claude auth login                 # skip if already signed in with a subscription
 freehand login claude --default
 freehand status
@@ -25,7 +25,7 @@ rechecks the sign-in. `freehand login anthropic` remains separate and uses API b
 In the browser or desktop app, go to **Settings → Models → Add connection → Claude Code → Verify subscription**.
 Choose a model from the connection's list. To check again after switching accounts, use **Verify subscription**.
 Desktop builds include the SDK but still require the installed `claude` command. For a development checkout use
-`uv sync --extra dev` and `uv run --no-sync freehand web`.
+`uv sync --extra dev --extra claude-agent` and `uv run --no-sync freehand web`.
 
 Before distributing an integration, review Anthropic's
 [Agent SDK authentication requirements](https://code.claude.com/docs/en/agent-sdk/overview), including its

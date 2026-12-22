@@ -488,13 +488,15 @@ name = "freehand-ai"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
-    { name = "claude-agent-sdk" },
     { name = "pillow", marker = "python_full_version >= '3.11'" },
     { name = "prompt-toolkit" },
     { name = "rich" },
 ]
 
 [package.optional-dependencies]
+claude-agent = [
+    { name = "claude-agent-sdk" },
+]
 copilot = [
     { name = "microsoft-copilot-sdk", marker = "python_full_version >= '3.11'" },
 ]
@@ -509,7 +511,7 @@ vertex = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=1.13,<2" },
-    { name = "claude-agent-sdk", specifier = ">=0.2.201,<0.3" },
+    { name = "claude-agent-sdk", marker = "extra == 'claude-agent'", specifier = ">=0.2.201,<0.3" },
     { name = "google-auth", extras = ["requests"], marker = "extra == 'vertex'", specifier = ">=2,<3" },
     { name = "microsoft-copilot-sdk", marker = "python_full_version >= '3.11' and extra == 'copilot'", specifier = "==2.0.6" },
     { name = "pillow", marker = "python_full_version >= '3.11'", specifier = ">=13.0.0" },
