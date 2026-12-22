@@ -1,4 +1,4 @@
-"""Claude Code owns the login. Only the adapter imports Anthropic's optional Agent SDK."""
+"""Claude Code owns the login. Only the adapter imports Anthropic's Agent SDK."""
 from __future__ import annotations
 
 import contextlib
@@ -16,7 +16,8 @@ except ImportError:
 
 STATUS_FILE = "claude-agent-verified"
 SIGN_IN = "Sign in to a Claude subscription with `claude auth login`, then run `freehand login claude`."
-INSTALL = 'Install Claude Code 2.1.248+ and "freehand-ai[claude-agent]", then run `claude auth login`.'
+INSTALL = ("Install Claude Code 2.1.248+, then run `claude auth login`. If it is already installed, reinstall "
+           "Freehand to restore the Claude Agent SDK.")
 CONFIG_ERROR = "Claude Agent uses Claude Code sign-in, not an API key, gateway or request overrides."
 
 

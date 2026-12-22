@@ -123,6 +123,13 @@ def test_the_bundled_cli_tells_the_model_a_command_that_reaches_its_mcp_servers(
     assert done.returncode == 0 and done.stdout.startswith("hi | "), done.stderr
 
 
+def test_claude_agent_sdk_is_installed_by_default():
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    default = text.split("\ndependencies = [\n", 1)[1].split("\n]", 1)[0]
+    assert '"claude-agent-sdk' in default
+    assert "\nclaude-agent = [" in text      # `freehand-ai[claude-agent]` and the desktop build still name the extra
+
+
 def test_update_uses_the_installer(tmp_path):
     pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
     pkg.parent.mkdir(parents=True)
