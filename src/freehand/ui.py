@@ -2441,7 +2441,10 @@ class Interactive:
         if acct and acct.get("refresh_token"):
             found.append(f"ChatGPT sign-in ({acct.get('email') or acct.get('subject')})"
                          + ("" if acct.get("plan_usage") else ", plan usage not enabled") + (" (in use)" * chatgpt))
-        from freehand.runtime import copilot
+        from freehand.runtime import claude, copilot
+        if claude.verified():
+            used = self.agent.cfg.get("provider") == providers.CLAUDE_AGENT
+            found.append("Claude Code (last verified)" + " (in use)" * used)
         if copilot.ready():
             found.append("GitHub Copilot (official runtime)")
         saved = store.api_keys()

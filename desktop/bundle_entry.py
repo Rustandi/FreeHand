@@ -30,6 +30,9 @@ def system_ca_file():
 if sys.argv[1:2] == ["__terminal__"]:
     from freehand.terminal_child import main
     main()
+elif sys.argv[1:2] == ["__claude_bridge__"]:
+    from freehand.claude_bridge import main
+    main()
 elif sys.argv[1:2] == ["__acp_mcp__"]:              # a session MCP worker of `freehand acp` (acp_mcp.Slot)
     from freehand.acp_mcp import main
     main()

@@ -9,7 +9,8 @@ const root = path.join(__dirname, "..", "..");
 const run = (command, args, env = {}) => execFileSync(command, args,
   { cwd: root, stdio: "inherit", env: { ...process.env, ...env } });
 
-run("uv", ["run", "--with", "pyinstaller", "pyinstaller", "--noconfirm", "--clean", "--onedir", "--name", "freehand",
+run("uv", ["run", "--extra", "claude-agent", "--with", "pyinstaller", "pyinstaller", "--noconfirm", "--clean",
+  "--onedir", "--name", "freehand", "--collect-submodules", "claude_agent_sdk", "--copy-metadata", "claude-agent-sdk",
   "--distpath", "desktop/runtime", "--workpath", "desktop/.pyinstaller", "--specpath", "desktop/.pyinstaller",
   "--collect-all", "freehand", "--collect-all", "anthropic", "--collect-all", "prompt_toolkit",
   "--collect-all", "rich", "--hidden-import", "freehand.terminal_child", "--hidden-import", "freehand.__main__",

@@ -1715,7 +1715,7 @@ class ClaudeAgent(Chat):
             import copilot
         cfg = agent.cfg
         if not claude.valid(cfg):
-            raise HTTPStatusError(400, claude.CONFIG_ERROR)
+            raise HTTPStatusError(0, claude.CONFIG_ERROR)
         if self.bridge is None:
             self.bridge = claude.Bridge()
         body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
@@ -1739,6 +1739,13 @@ class ClaudeAgent(Chat):
             return result
         except copilot.CopilotError as exc:
             agent._check_cancel()
+            if exc.status == 401:
+                claude.remember(False)
+                raise _auth.NeedLogin(claude.SIGN_IN) from None
+            # The SDK's generic invalid_request (and adapter failures) do not diagnose a transcript edit.
+            if exc.status == 400:
+                raise HTTPStatusError(400, json.dumps({"error": {"code": "claude_agent_error",
+                                                               "message": str(exc)}})) from None
             raise HTTPStatusError(exc.status, str(exc)) from None
         finally:
             agent._resp = None
