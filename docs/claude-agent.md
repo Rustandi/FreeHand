@@ -1,21 +1,36 @@
 # Claude Agent
 
-This optional CLI provider uses the installed `claude` binary through the Claude Agent SDK. It is not the
+This experimental provider uses the installed `claude` binary through the Claude Agent SDK. It is not the
 `anthropic` Messages API provider. Results are not directly comparable with Freehand’s API benchmarks.
 
-Install Claude Code and the `claude-agent` extra. Sign in through Claude Code, not through Freehand:
+Install Claude Code 2.1.248 or newer. Freehand requires a version that treats replayed text literally instead of
+expanding file mentions or running slash commands. Sign in through Claude Code, not through Freehand.
+From this checkout:
 
 ```sh
-uv tool install 'freehand-ai[claude-agent]'
-claude auth login
-freehand login claude-agent
+uv tool install '.[claude-agent]'
+claude auth login                 # skip if already signed in with a subscription
+freehand login claude --default
+freehand status
 freehand models --provider claude-agent
 freehand check --provider claude-agent --model opus
 freehand --provider claude-agent --model opus
 ```
 
-`freehand login claude-agent` verifies the existing subscription; add `--default` to select it for new sessions.
-The terminal `/login` menu can also verify and select Claude Code. Freehand never asks for a Claude token.
+`freehand login claude` (alias `freehand login claude-agent`) verifies the existing subscription without changing
+providers unless you pass `--default`. The terminal `/login` menu can also verify and select Claude Code.
+Freehand records the last successful check with an empty `claude-agent-verified` file, not a token. `freehand status`
+rechecks the sign-in. `freehand login anthropic` remains separate and uses API billing.
+
+In the browser or desktop app, go to **Settings → Models → Add connection → Claude Code → Verify subscription**.
+Choose a model from the connection's list. To check again after switching accounts, use **Verify subscription**.
+Desktop builds include the SDK but still require the installed `claude` command. For a development checkout use
+`uv sync --extra dev --extra claude-agent` and `uv run --no-sync freehand web`.
+
+Before distributing an integration, review Anthropic's
+[Agent SDK authentication requirements](https://code.claude.com/docs/en/agent-sdk/overview), including its
+prior approval requirement for third-party products offering subscription login or rate limits.
+
 `check` sends a short task and executes a shell tool in a temporary directory. It consumes subscription usage.
 `/model` lists the models Claude Code reports. You can also specify an exact model ID. The available models and
 reasoning levels depend on Claude Code and your plan. Log out with `claude auth logout`.

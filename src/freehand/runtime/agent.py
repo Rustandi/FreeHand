@@ -565,7 +565,7 @@ class ModelError(Exception):
 
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
-            return True
+            return self.code != "claude_agent_error"
         if self.status == 422:
             # Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
             message = error_detail(self.body)

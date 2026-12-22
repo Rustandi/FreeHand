@@ -95,7 +95,8 @@ def credential(config: dict) -> dict:
     prov = providers.get(config.get("provider") or providers.RESPONSES)
     if prov.name == providers.CLAUDE_AGENT:
         from freehand.runtime import claude
-        return {"source": "Claude Code", "variable": "", "ready": not claude.problem(config), "saved": False}
+        ready = claude.verified() and not claude.problem(config)
+        return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
@@ -147,6 +148,8 @@ def overview() -> dict:
     presets[:0] = [
         {"id": "custom", "name": "Custom compatible service", "config": {"provider": providers.CHAT,
          "auth": "api_key"}},
+        {"id": providers.CLAUDE_AGENT, "name": "Claude Code",
+         "config": {"provider": providers.CLAUDE_AGENT, "auth": "auto"}},
         {"id": "copilot", "name": "GitHub Copilot", "config": {"provider": providers.COPILOT, "auth": "auto"}},
         {"id": "chatgpt", "name": "ChatGPT sign-in", "config": {"provider": providers.RESPONSES,
          "auth": "chatgpt"}},
@@ -268,9 +271,10 @@ def mutate(request: dict) -> dict:
             require(cid or len(profiles) < 100, "At most 100 connections may be saved.")
             cid = cid or uuid.uuid4().hex[:12]
             # Custom connections get isolated credentials unless the person explicitly shares a variable (and those
-            # signed by a sign-in, Copilot's or Google's, take none).
+            # signed by an external sign-in take none).
             if (not config.get("api_key_env") and not config.get("gateway") and cid != "current"
-                    and config["provider"] != providers.COPILOT and config.get("auth") != "google"):
+                    and config["provider"] not in (providers.COPILOT, providers.CLAUDE_AGENT)
+                    and config.get("auth") != "google"):
                 config["api_key_env"] = f"FREEHAND_CONNECTION_{cid.upper()}_API_KEY"
             previous = profiles.get(cid)
             check_required = (previous is None or identity(previous["config"]) != identity(config)

@@ -1335,7 +1335,7 @@
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
-      const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
+      const signs = (p) => ["copilot", "claude-agent"].includes(p.config.provider) || p.config.auth === "chatgpt"
         || (serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
         : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
@@ -1436,6 +1436,13 @@
         // the key first when it is missing: nothing else works without it
         const keyRow = () => {
           if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
+          if (p.config.provider === "claude-agent") {
+            return sub("Claude Code", p.credential?.ready
+              ? tr("Subscription verified at last check. Sign out with `claude auth logout`.",
+                "上次检查已验证订阅。运行 `claude auth logout` 退出。")
+              : tr("Run `claude auth login` in a terminal, then verify here.", "在终端运行 `claude auth login`，再验证。"),
+            verifyClaude(async () => { data = await request("connections"); if (active(body)) draw(); }));
+          }
           if (p.config.provider === "copilot") {
             return sub("GitHub Copilot", p.credential?.ready
               ? tr("Signed in with your Copilot subscription.", "已用你的 Copilot 订阅登录。")
@@ -1724,6 +1731,7 @@
             tile.type = "button";
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
+              : preset.id === "claude-agent" ? tr("Claude Code subscription, no key", "Claude Code 订阅，无需密钥")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
@@ -1853,7 +1861,10 @@
           if (active(body)) draw();
           toast(tr("Connection added", "连接已添加"));
         };
-        if (preset.id === "copilot") {
+        if (preset.id === "claude-agent") {
+          nodes.push(actions(tr("Uses your existing Claude Code subscription. Sign in first with `claude auth login`.",
+            "使用已有的 Claude Code 订阅。请先运行 `claude auth login` 登录。"), verifyClaude(create)));
+        } else if (preset.id === "copilot") {
           const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
           nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
             "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
@@ -1866,6 +1877,18 @@
               () => ready ? create() : signIn(create), "ink")));
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
+      };
+      const verifyClaude = (then) => {
+        const label = tr("Verify subscription", "验证订阅");
+        const verify = button(label, async () => {
+          verify.disabled = true;
+          verify.textContent = tr("Verifying…", "正在验证…");
+          try {
+            await api("/api/login", { service: "claude-agent" });
+            if (verify.isConnected) await then();
+          } finally { verify.disabled = false; verify.textContent = label; }
+        }, "ink");
+        return verify;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
       const signIn = async (then, service = "chatgpt", agreed = false) => {
@@ -1970,7 +1993,8 @@
       };
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
-        const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
+        const source = p.credential?.source;
+        const signs = p.config.auth === "chatgpt" || ["claude-agent", "copilot"].includes(p.config.provider);
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
@@ -2097,7 +2121,8 @@
       profileName.setAttribute("aria-label", "Connection name");
       let makeDefault = false, removeKey = false;
       const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
-        anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" };
+        "claude-agent": "Claude Code (Agent SDK)", anthropic: "Anthropic Messages",
+        copilot: "GitHub Copilot (official SDK)" };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
@@ -2490,9 +2515,10 @@
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
+        keyCard.hidden = ["copilot", "claude-agent"].includes(provider.value) || (Boolean(profile)
           && ["chatgpt", "none"].includes(authentication.value));
       };
+      provider.addEventListener("change", showKey);
       authentication.addEventListener("change", showKey);
       showKey();
       if (modelOnly) {

@@ -183,3 +183,106 @@ def test_activity_forwards_counts_only(monkeypatch):
     worker.stream({"type": "thinking_delta", "thinking": "private"})
     worker.stream({"type": "input_json_delta", "partial_json": "partial"})
     assert events == [{"event": "response.generation.progress", "data": {"chars": 7}}] * 2
+
+
+def test_claude_alias_status_and_default_survive_saving_an_api_key(monkeypatch, isolated_home, capsys):
+    from freehand.runtime import auth
+    monkeypatch.setattr(claude, "models", lambda: ["opus"])
+    assert cli.main(["login", "claude", "--default"]) == 0
+    assert not (isolated_home / "auth.json").exists()
+    capsys.readouterr()
+    assert cli.main(["status"]) == 0
+    assert "Claude Code subscription verified" in capsys.readouterr().out
+    monkeypatch.setattr(auth.Store, "set_api_key", lambda *args: True)
+    cli.save_key("Anthropic", providers.ANTHROPIC, "ANTHROPIC_API_KEY", "unused", service="anthropic")
+    assert session.read_settings()["provider"] == providers.CLAUDE_AGENT
+    assert cli.main(["login", "claude", "--key-env", "CUSTOM"]) == 2
+
+
+@pytest.mark.parametrize("status", [0, 400, 401, 429])
+def test_adapter_failure_preserves_edits_and_new_question(tmp_path, monkeypatch, status):
+    from freehand.runtime import copilot
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"provider": providers.CLAUDE_AGENT})
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    a = agent.Agent(tmp_path)
+    a.start()
+    a.items = [a.provider.note("old history")]
+    a.save_transcript()
+    a.save_meta()
+    path = tmp_path / "transcript.json"
+    path.write_text(path.read_text().replace("old history", "edited history"))
+    claude.remember(True)
+
+    def fail(*args, **kwargs):
+        raise copilot.CopilotError("adapter failed", status)
+
+    monkeypatch.setattr(claude.Bridge, "request", fail)
+    outcome, message = a.submit("new question")
+    assert outcome == "error"
+    assert "edited history" in path.read_text() and "new question" in path.read_text()
+    if status == 401:
+        assert "claude auth login" in message and not claude.verified()
+
+
+def test_compaction_keeps_commands_and_bounds_results():
+    from freehand.runtime import compaction
+    provider = providers.ClaudeAgent()
+    call = {"id": "one", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo ok"}'}}
+    items = [{"role": "assistant", "content": "", "tool_calls": [call]}, provider.tool_result("one", "x" * 7000)]
+    summary = compaction.serialize(items, provider)
+    assert "echo ok" in summary and "5000 more characters truncated" in summary
+
+
+@pytest.mark.parametrize("reason", ["max_tokens", "model_context_window_exceeded", "refusal"])
+def test_stop_reason_reaches_freehand(monkeypatch, reason):
+    class Client:
+        async def query(self, message):
+            pass
+
+        async def receive_response(self):
+            yield sdk.AssistantMessage(content=[sdk.TextBlock(text="partial")], model="opus", error=None,
+                                       usage={}, stop_reason=reason)
+            yield sdk.ResultMessage(is_error=False, usage={}, stop_reason=None)
+
+    sdk = NS(types=NS(StreamEvent=type("Stream", (), {})), AssistantMessage=type("Assistant", (NS,), {}),
+             ResultMessage=type("Done", (NS,), {}), TextBlock=type("Text", (NS,), {}))
+    events = []
+    monkeypatch.setattr(worker, "emit", lambda result: events.append(result))
+    asyncio.run(worker.query(sdk, Client(), {"items": [{"role": "user", "content": "q"}]}, worker.Handoff()))
+    result, = events
+    if reason == "refusal":
+        assert result["refusal"] and result["stop_reason"] == reason
+    else:
+        assert result["status"] == "incomplete" and result["incomplete_details"]["reason"] == reason
+
+
+def test_literal_prompts_and_minimum_cli_version(monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setattr(claude, "executable", lambda: "claude")
+    version = NS(stdout=b"2.1.247 (Claude Code)")
+    monkeypatch.setattr(worker.subprocess, "run", lambda *args, **kwargs: version)
+    with pytest.raises(worker.Problem, match="2.1.248"):
+        worker.check_version("claude", tmp_path)
+    version.stdout = b"2.1.248 (Claude Code)"
+    options = []
+
+    class Client:
+        def __init__(self, options):
+            assert options.verbatim_prompts and options.tools == []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get_server_info(self):
+            return {"account": {"apiProvider": "firstParty", "subscriptionType": "Max"}, "models": []}
+
+    fake = NS(ClaudeAgentOptions=NS, ClaudeSDKClient=Client)
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake)
+    monkeypatch.setattr(worker, "emit", lambda result: options.append(result))
+    asyncio.run(worker.run({"operation": "models"}))
+    assert options == [[]]
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert claude.Bridge().command("freehand") == ["freehand", "__claude_bridge__"]

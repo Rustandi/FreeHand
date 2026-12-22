@@ -74,6 +74,7 @@ def ready() -> bool:
 
 class Bridge:
     module = "freehand.copilot_bridge"
+    status_file = "copilot-status.json"
     label = "Copilot"
     install = INSTALL
 
@@ -86,7 +87,7 @@ class Bridge:
 
     def account_identity(self) -> Any:
         try:
-            metadata = (auth.home() / "copilot-status.json").stat()
+            metadata = (auth.home() / self.status_file).stat()
             identity = (metadata.st_ino, metadata.st_mtime_ns)
         except OSError:
             identity = None
@@ -103,6 +104,9 @@ class Bridge:
         python = env.get("FREEHAND_COPILOT_PYTHON") or sys.executable
         return python, env
 
+    def command(self, python: str) -> list[str]:
+        return pylaunch.module_command(self.module, python=python)
+
     def start(self) -> None:
         identity = self.account_identity()
         if self.process is not None:
@@ -112,7 +116,7 @@ class Bridge:
         self.identity = identity
         python, env = self.launch()
         try:
-            command = pylaunch.module_command(self.module, python=python)
+            command = self.command(python)
             proc = osutil.popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, encoding="utf-8", env={**pylaunch.child_env(env), "PYTHONUNBUFFERED": "1"})
         except OSError:
@@ -170,7 +174,7 @@ class Bridge:
                     if not isinstance(message, dict):
                         raise CopilotError(f"The {self.label} adapter sent an invalid response.")
                     if "error" in message:
-                        raise CopilotError(str(message["error"]), int(message.get("status") or 400))
+                        raise CopilotError(str(message["error"]), int(message.get("status", 400)))
                     if "result" in message:
                         self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
                         self.idle.daemon = True

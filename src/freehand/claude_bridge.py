@@ -4,13 +4,31 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import shutil
+import re
+import subprocess
 import sys
 import tempfile
 
+from freehand.runtime import claude
+
 
 class Problem(Exception):
-    pass
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+def check_version(cli, cwd):
+    # Older CLIs ignore verbatim_prompts and can expand file mentions in replayed tool output.
+    try:
+        result = subprocess.run([cli, "--version"], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=10, check=True)
+        match = re.match(rb"(\d+)\.(\d+)\.(\d+)\b", result.stdout)
+        if match and tuple(map(int, match.groups())) >= (2, 1, 248):
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise Problem("Claude Code 2.1.248 or newer is required. Check `claude --version`.")
 
 
 def emit(**message):
@@ -26,7 +44,7 @@ def subscription(info):
     account = (info or {}).get("account") or {}
     if (account.get("apiProvider") != "firstParty" or not account.get("subscriptionType")
             or account.get("apiKeySource")):
-        raise Problem("Sign in to a Claude subscription with `claude auth login` before using Claude Agent.")
+        raise Problem(claude.SIGN_IN, 401)
 
 
 def prompt(items):
@@ -154,16 +172,21 @@ def stream(delta):
 async def query(sdk, client, request, tools, items=None):
     await client.query(prompt(items or request["items"]))
     text, usage, model = "", {}, None
-    tracker, message_id = Usage(), None
+    tracker, message_id, stop = Usage(), None, None
     async for event in client.receive_response():
         if isinstance(event, sdk.types.StreamEvent):
             stream(event.event.get("delta") or {})
         elif isinstance(event, sdk.AssistantMessage):
             if event.error:
-                raise Problem(f"Claude Code returned {event.error}.")
+                status = {"authentication_failed": 401, "billing_error": 402, "rate_limit": 429,
+                          "server_error": 500, "invalid_request": 400}.get(event.error, 0)
+                raise Problem("Claude Code could not complete the request.", status)
+            stop = getattr(event, "stop_reason", None)
             model = event.model
             message_id = getattr(event, "message_id", None)
             usage = event.usage or usage
+            if stop == "refusal":
+                continue
             for block in event.content:
                 if isinstance(block, sdk.TextBlock):
                     text += block.text
@@ -180,10 +203,19 @@ async def query(sdk, client, request, tools, items=None):
                         return request, None
                     text = ""
         elif isinstance(event, sdk.ResultMessage):
-            if event.is_error or not text:
-                raise Problem("Claude Code ended without an answer. Check the model and subscription in Claude Code.")
+            if event.is_error:
+                status = getattr(event, "api_error_status", None) or 0
+                raise Problem("Claude Code could not complete the request.", status)
+            stop = getattr(event, "stop_reason", None) or stop
             output = {"role": "assistant", "content": text}
-            emit(result=tracker.response(output, model, usage or event.usage or {}, message_id))
+            result = tracker.response(output, model, usage or event.usage or {}, message_id)
+            if stop == "refusal":
+                result.update(stop_reason=stop, refusal={"type": "refusal"})
+            elif stop in ("max_tokens", "model_context_window_exceeded"):
+                result.update(status="incomplete", incomplete_details={"reason": stop})
+            elif not text or getattr(event, "terminal_reason", None) not in (None, "completed"):
+                raise Problem("Claude Code stopped before completing the turn.")
+            emit(result=result)
             return request, output
     raise Problem("Claude Code stopped before completing the turn.")
 
@@ -191,16 +223,19 @@ async def query(sdk, client, request, tools, items=None):
 async def run(request):
     import claude_agent_sdk as sdk
 
-    cli = shutil.which("claude")
+    cli = claude.executable()
     if not cli:
         raise Problem("Install Claude Code first.")
+    with tempfile.TemporaryDirectory() as cwd:
+        check_version(cli, cwd)
     while request:
         handoff = Handoff()
         tools = [handoff.tool(sdk, t) for t in request.get("tools", [])]
         servers = {"freehand": sdk.create_sdk_mcp_server(name="freehand", tools=tools)} if tools else {}
         with tempfile.TemporaryDirectory() as cwd:
             options = sdk.ClaudeAgentOptions(
-                cli_path=cli, cwd=cwd, tools=[], setting_sources=[], strict_mcp_config=True, mcp_servers=servers,
+                cli_path=cli, cwd=cwd, tools=[], setting_sources=[], strict_mcp_config=True,
+                verbatim_prompts=True, mcp_servers=servers,
                 allowed_tools=[f"mcp__freehand__{tool.name}" for tool in tools], system_prompt=request.get("prompt"),
                 model=request.get("model"), effort=request.get("effort"), include_partial_messages=True,
                 env=({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request["max_output_tokens"])}
@@ -224,12 +259,16 @@ async def run(request):
                         break
 
 
-if __name__ == "__main__":
+def main():
     while line := sys.stdin.buffer.readline():
         try:
             asyncio.run(run(json.loads(line)))
         except Problem as exc:
-            emit(error=str(exc))
+            emit(error=str(exc), status=exc.status)
         except Exception:
             # SDK exceptions can include request content or process output.
-            emit(error="Claude Agent SDK failed. Check the CLI version, sign-in and model.")
+            emit(error="Claude Agent SDK failed. Check the CLI version, sign-in and model.", status=0)
+
+
+if __name__ == "__main__":
+    main()
