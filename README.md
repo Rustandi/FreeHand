@@ -242,7 +242,8 @@ See [Benchmark runs](docs/benchmarks.md) for setup and configuration.
 | Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
 
-`/model` switches the model, and the provider with it, in a running session.
+Use `/model` or the model picker to [switch connections mid-session](docs/usage.md#continuing-on-another-connection).
+The next message sends the conversation history to the selected service.
 
 ## Security
 

@@ -56,6 +56,17 @@ first-party harness scoring higher.
 `~/.freehand/auth.json`, which only your account can read; a key in the environment is passed on to commands.
 Every setting is in [config.md](config.md).
 
+### Continuing on another connection
+
+If Claude hits a usage limit, you can continue the same conversation on a saved OpenAI connection. Wait for the
+turn to end or stop it, run `/model` (Alt-P), choose **Switch to …** for the connection, then pick its model.
+In the browser or desktop app, use the connection menu at the top of the model picker. Send your next message
+as usual. You can switch back the same way. This does not change the default connection for new sessions.
+
+The next request shares the existing transcript, including tool calls and results, with the selected service.
+Private reasoning is omitted. The working directory and session ID stay the same. The conversation must still
+fit the new model's context window. Typing `/model NAME` alone stays on the current connection.
+
 ## In a session
 
 The conversation scrolls up: your messages, the model's replies as rendered Markdown, a run of commands as one line

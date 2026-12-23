@@ -133,10 +133,12 @@ add model tools, change messages, or introduce automatic agent workflows.
 - The model picker shows one connection at a time. Star a model or press Cmd/Ctrl-D on the highlighted row to
   pin it to **Favorites** for that connection. Each model appears once. Removing its star restores it to its
   original position. Without favorites, the list has no section headings.
-- Before starting a conversation, use the connection menu above the search field to browse another saved
-  connection. Browsing does not change the default. Search across connections by model, connection or source;
-  clearing the search returns to the list. Inside a conversation only its own connection is available.
-- Picking a model on another connection makes that connection the default for new conversations, just like
+- Use the connection menu above the search field to browse saved connections. Browsing does not switch models.
+  Inside a conversation, wait for the turn to finish or stop it, select a connection, then pick a model. Only this
+  conversation switches. Your next message sends the converted conversation history to the new service, including
+  tool calls and results but not private reasoning. Search stays within the selected connection.
+- Before starting a conversation, search across connections by model, connection or source. Picking a model on
+  another connection makes that connection the default for new conversations, just like
   **Make default** in Settings. If the connection has no default model yet, the pick also sets that model.
   Click a model and adjust its reasoning effort without closing the picker. Changes apply immediately. Click
   outside, click the model chip again or press Esc to dismiss. With the search field focused, use the arrow keys

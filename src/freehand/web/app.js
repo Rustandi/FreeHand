@@ -1807,6 +1807,7 @@ function showEvent(ev) {
       notice("Queued messages were not sent; they are back in the input.");
       break;
     }
+    case "connection_changed":
     case "questions_changed":
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
@@ -5008,7 +5009,7 @@ function syncModels() {
   view.modelEfforts = {};
   const pop = document.querySelector(".pop.models");
   // The picker's own activation changes the scope while it stays open. External changes still dismiss it.
-  if (pop && (view.session || pop.dataset.activating !== pickerConnection())) closeMenus();
+  if (pop && pop.dataset.activating !== pickerConnection()) closeMenus();
   return true;
 }
 
@@ -5072,6 +5073,14 @@ async function chooseModel(picked) {
 // one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
 async function chooseConnectionModel(source, model) {
   const connection = source.profile;
+  if (view.session) {
+    const id = view.session;
+    const { state } = await api(at("config"), { key: "connection", value: { id: source.id, model } });
+    if (id !== view.session) return;
+    setState(state);
+    toast(`${connection.name} · ${model} · this conversation only`);
+    return;
+  }
   const hasDefault = Boolean(connection.config.model || connection.default_model);
   await api("/api/workbench/connection", { operation: "activate", id: connection.id,
     ...(hasDefault ? {} : { model }) });
@@ -5122,7 +5131,9 @@ function pickModelAndEffort() {
   pop.setAttribute("aria-label", "Model and reasoning effort");
   const search = el("input");
   search.type = "search";
-  search.placeholder = "Search models, connections or sources";
+  // A typed model ID in a live conversation must not silently select another service with a matching name.
+  const crossSearch = !view.session;
+  search.placeholder = crossSearch ? "Search models, connections or sources" : "Search models or type a model ID";
   search.setAttribute("aria-label", search.placeholder);
   search.autocomplete = "off";
   // Enter can switch connections, so announce the highlighted option as the user navigates.
@@ -5146,7 +5157,7 @@ function pickModelAndEffort() {
   const efforts = el("div", "efforts");
   pop.append(switcher, menu, search, list, efforts);
 
-  // Browsing another connection is local to this panel. Only a model pick changes the default.
+  // Browsing is local to this panel. A pick in an existing conversation never activates a new default.
   const initial = { id: pickerConnection(), name: pickerName(), models: view.models, error: view.modelsError };
   const sources = [initial];
   let browsing = initial, searchFrom = initial, shown = [], at = -1, lastQuery = null;
@@ -5193,13 +5204,14 @@ function pickModelAndEffort() {
       pop.dataset.activating = source.id;
       await chooseConnectionModel(source, name);
       if (source.id !== pickerConnection()) return;
+      if (!initial.profile && sources[0] === initial) sources.shift();
       source.name = pickerName();
       if (view.modelsLoading) view.modelsLoading.then(() => {
         if (pop.isConnected && source.id === pickerConnection()) updateActive(source);
       });
     }
     browsing = source;
-    if (!close && query()) sources.forEach(discover);
+    if (crossSearch && !close && query()) sources.forEach(discover);
   }, close);
   const toggleFavorite = ({ source, name }) => {
     const stars = new Set(modelFavorites(source.id));
@@ -5225,7 +5237,7 @@ function pickModelAndEffort() {
     button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
     if (current) button.append(icon("check"));
     // The switcher already names the connection. Keep distinguishing gateway prefixes even when not searching.
-    const label = switcher.hidden || query() ? source.name : "";
+    const label = switcher.hidden || (crossSearch && query()) ? source.name : "";
     const origin = listed ? modelOrigin(name, label, hasMultipleSources(source.models))
       : (switcher.hidden ? "" : label);
     if (origin) {
@@ -5257,7 +5269,7 @@ function pickModelAndEffort() {
     lastQuery = q;
     shown = [];
     list.replaceChildren();
-    const global = q && sources.length > 1;
+    const global = crossSearch && q && sources.length > 1;
     const title = global ? el("span", "picker-label", "All connections")
       : el("span", "picker-label raw", browsing.name);
     switcher.replaceChildren(icon("globe"), title, icon("down"));
@@ -5332,7 +5344,7 @@ function pickModelAndEffort() {
     if (pop.isConnected && (query() || source === browsing)) onDiscovery();
   };
   const refresh = () => {
-    if (query()) sources.forEach(discover); else discover(browsing);
+    if (crossSearch && query()) sources.forEach(discover); else discover(browsing);
     render();
   };
   search.addEventListener("input", refresh);
@@ -5366,8 +5378,9 @@ function pickModelAndEffort() {
       button.setAttribute("role", "menuitemradio");
       button.setAttribute("aria-checked", String(source === browsing));
       button.append(el("span", "picker-label raw", source.name));
-      if (source.id === pickerConnection()) button.append(el("span", "picker-note", "Default"));
-      else if (source.setup) button.append(el("span", "picker-note", "Sign in"));
+      if (source.id === pickerConnection()) {
+        button.append(el("span", "picker-note", view.session ? "Current" : "Default"));
+      } else if (source.setup) button.append(el("span", "picker-note", "Sign in"));
       if (source === browsing) button.append(icon("check"));
       button.addEventListener("click", source.setup ? manage : () => {
         hideMenu();
@@ -5412,11 +5425,11 @@ function pickModelAndEffort() {
   prefetchModels().then(() => {
     if (pop.isConnected && initial.id === pickerConnection()) updateActive(initial);
   });
-  if (!view.session) {
+  if (!view.session || !atWork(view.state)) {
     api("/api/workbench/connections").then(({ items, active }) => {
-      if (!pop.isConnected || active !== initial.id || items.length < 2) return;
+      if (!pop.isConnected || (!view.session && active !== initial.id)) return;
       for (const profile of items) {
-        if (profile.id === active) {
+        if (profile.id === initial.id) {
           initial.profile = profile;
           initial.name = profile.name;
         } else {
@@ -5425,7 +5438,12 @@ function pickModelAndEffort() {
           sources.push({ id: profile.id, name: profile.name, profile, setup });
         }
       }
+      if (sources.length < 2) return;
       switcher.hidden = false;
+      if (view.session) {
+        pop.insertBefore(el("span", "sub", "Switching sends this conversation’s history to the new connection "
+          + "with your next message."), search);
+      }
       refresh();
     }, (err) => {
       if (pop.isConnected) { pop.insertBefore(el("p", "empty", err.message), efforts); place(); }

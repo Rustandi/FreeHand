@@ -1,5 +1,4 @@
-"""Browse one connection at a time; only a model pick changes the default. Search spans connections
-on a new conversation, but an existing conversation never switches services."""
+"""Browse saved connections. Only a pick on the new conversation page changes the default."""
 from __future__ import annotations
 
 import json
@@ -92,12 +91,18 @@ def clean(page):
     assert not page.console_errors, page.console_errors
 
 
-def test_switcher_only_on_new_conversations_and_other_lists_load_on_demand(client, chrome_page, monkeypatch):
+def test_switcher_in_existing_and_new_conversations_and_other_lists_load_on_demand(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
-    start(page, client, wb.create(client))
-    assert mp.picker(page) == [CLAUDE, "shared"]
-    assert not page.eval(SWITCH)
+    sid = wb.create(client)
+    start(page, client, sid)
+    open_picker(page)
+    choose_group(page, b, DEEPSEEK[1])
+    assert page.eval("view.session") == sid and page.eval("view.state.provider") == "openai-chat"
+    assert wb.get(client, "connections")[1]["active"] == a
+    choose_group(page, c, "shared")
+    assert client.hub.controller(sid).agent.cfg["api_base"] == C_BASE
+    assert wb.get(client, "connections")[1]["active"] == a
     assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == "model-list"
     new_page(page)
     page.eval("window.realFetch = fetch; window.requests = []; fetch = (url, opts) => {"
@@ -835,7 +840,9 @@ def test_favorites_show_their_connection_and_route_in_the_list_and_composer(clie
     page.eval("closeMenus()")
     page.eval(f"openSession({json.dumps(sid)})")
     assert mp.picker(page) == models[A_BASE]
-    assert page.eval(sources) == ["OpenRouter"] * 3 and page.eval(chip) == "OpenRouter"
+    page.wait_for(f"Boolean({SWITCH})")
+    assert page.eval(f"{SWITCH}.textContent") == "OpenRouter"
+    assert page.eval(sources) == [] and page.eval(chip) == "OpenRouter"
     clean(page)
 
 

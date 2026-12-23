@@ -969,11 +969,18 @@ class Agent:
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
+        if old == provider:
+            # A different account on the same API cannot verify the old account's private reasoning either.
+            items = [dict(item) for item in items]
+            self.provider.strip_reasoning(items)
         self.items = items
         self.cfg.update(model=model, provider=provider, **settings)
         if hasattr(self.provider, "close"):
             self.provider.close()
         self.provider = _providers.get(provider)
+        self.meta["auth"] = None
+        if self.provider.name == _providers.COPILOT:
+            self.provider.apply_window(self)
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
         self._last_wire, self._keepalive_off = None, False
@@ -983,6 +990,9 @@ class Agent:
                               f"{self.h / 'transcript.json'} was converted to the "
                               f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
                               f"not be carried over.")
+        if "connection_id" in settings:
+            self.meta["connection_revision"] = uuid.uuid4().hex
+        if before or "connection_id" in settings:
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
             self.save_transcript()
@@ -1091,6 +1101,14 @@ class Agent:
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
         disk = read_json(self.state_dir / "meta.json", None)
+        # Switching accounts can leave the transcript byte-for-byte identical. A second open interface must
+        # still pick up the new provider and credentials before it can send another message.
+        if isinstance(disk, dict) and disk.get("connection_revision") != self.meta.get("connection_revision"):
+            self.start()
+            self.request_ends = []
+            self._last_wire, self._keepalive_off = None, False
+            self.context_est = None
+            return True
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
         if not theirs or theirs == self.transcript_sha:
             return False

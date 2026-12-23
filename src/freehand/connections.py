@@ -11,7 +11,8 @@ import uuid
 import urllib.error
 
 from freehand import session
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, osutil, providers
+from freehand.runtime.agent import Agent, DEFAULT_CONFIG
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -217,23 +218,29 @@ def clean_models(models: Any) -> list[str]:
     return clean
 
 
+def profile_id(cfg: dict, settings: dict) -> str | None:
+    """A CLI provider override or a later endpoint edit can leave the ID pointing at a different service."""
+    cid = cfg.get("connection_id") or "current"
+    profiles = settings.get("connections") or {}
+    if cid == (settings.get("active_connection") or "current"):
+        config = settings
+    else:
+        profile = profiles.get(cid) if isinstance(profiles, dict) else None
+        config = profile.get("config") if isinstance(profile, dict) else None
+    if not isinstance(config, dict) or cfg.get("gateway") != config.get("gateway"):
+        return None
+    return cid if cfg.get("gateway") or identity(cfg) == identity(config) else None
+
+
 def saved_models(cfg: dict) -> list[str] | None:
-    """The model list saved for the connection a config names, when the profile still describes the same
-    service: an old session whose profile's endpoint was edited keeps discovering, as does a config without
-    a connection or with a gateway that changed."""
-    profiles = session.load_settings().get("connections")
+    """An old session whose profile was edited keeps discovering instead of taking the new endpoint's list."""
+    settings = session.load_settings()
+    profiles = settings.get("connections")
     profile = profiles.get(cfg.get("connection_id")) if isinstance(profiles, dict) else None
     models = profile.get("models") if isinstance(profile, dict) else None
     if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
         return None
-    config = profile.get("config") if isinstance(profile, dict) else None
-    if not isinstance(config, dict):
-        return None
-    if cfg.get("gateway") != config.get("gateway"):
-        return None
-    if not cfg.get("gateway") and identity(cfg) != identity(config):
-        return None
-    return list(models)
+    return list(models) if profile_id(cfg, settings) else None
 
 
 def mutate(request: dict) -> dict:
@@ -328,6 +335,44 @@ def mutate(request: dict) -> dict:
             require(False, "Could not save the connection. A submitted credential change may already be saved; "
                     "check disk permissions and try again.", 500)
     return {"id": cid, "ok": True, "check_required": check_required}
+
+
+def switch_session(agent: Agent, cid: str, model: str) -> None:
+    """Move only this session. Resolve the saved profile locally, never accept endpoint or auth fields from a pick."""
+    data = materialize(session.read_settings())
+    require(isinstance(cid, str) and cid in data["connections"], "Connection not found.")
+    names = clean_models([model])
+    require(bool(names), "Choose a model.")
+    activate(data, cid)  # in memory only: use exactly the defaults a new session on this connection would get
+    target = session.new_config(agent.h, interactive=True, settings=data, overrides={"model": names[0]})
+    problem = session.credentials_problem(target)
+    if problem:
+        raise ValueError(problem)
+    keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+    with agent._session_lock():
+        agent.sync()
+        path = agent.h / "config.json"
+        previous = json.loads(osutil.read_text(path))
+        saved = {k: v for k, v in previous.items() if k not in keys}
+        saved.update({k: target[k] for k in keys if k in target})
+        # Keep the original items until the converted transcript and its metadata are both on disk.
+        # The converter builds new rows, so this does not need a second copy of a long conversation.
+        agent.load_transcript_if_edited(when="between turns")
+        items, cfg, meta = agent.items, agent.cfg.copy(), agent.meta.copy()
+        notes, edited, digest = agent.notes.copy(), agent.edited_pending, agent.transcript_sha
+        session._atomic_write_json(path, saved)
+        try:
+            agent.switch_api(**{k: target.get(k, DEFAULT_CONFIG.get(k)) for k in keys})
+        except Exception:
+            session._atomic_write_json(path, previous)
+            if agent.items is not items:
+                agent.items, agent.cfg, agent.meta = items, cfg, meta
+                agent.notes, agent.edited_pending = notes, edited
+                agent.provider = providers.get(cfg["provider"])
+                agent.load_prompt()
+                if agent.transcript_sha != digest:
+                    agent.save_transcript()
+            raise
 
 
 def picker_config(cid: str | None, cwd: Path) -> dict:

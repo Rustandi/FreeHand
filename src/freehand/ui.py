@@ -1336,7 +1336,7 @@ class Interactive:
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
         self.pastes: dict[int, str] = {}
         self.prefill = ""
-        self.model_cache: dict[tuple[Any, Any], list[str]] = {}
+        self.model_cache: dict[str, list[str]] = {}
         self.resumed = False
         self.context_estimate: tuple[float, Any] | None = None
         self.hold_lock = threading.RLock()
@@ -2496,17 +2496,24 @@ class Interactive:
             if not arg:
                 models = self.models()
                 current = str(self.agent.cfg["model"])
-                if models:
+                settings = connections.materialize(session.read_settings())
+                active = connections.profile_id(self.agent.cfg, settings)
+                others = [(cid, p["name"]) for cid, p in settings["connections"].items()
+                          if cid != active and (p["config"].get("provider") == providers.CHAT
+                                                or connections.credential(p["config"])["ready"])]
+                if models or others:
                     rows = [(m, "current" if m == current else "") for m in models]
+                    rows.extend((f"Switch to {name}…", "connection · this session only") for _, name in others)
                     pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
-                                       subtitle="Used for this session and new ones · type a name the list "
-                                                "does not have to use it",
+                                       subtitle="Choose a model or type a name the list does not have.",
                                        typed=("Use “{}”", "a name the service did not list"))
+                    if isinstance(pick, int) and pick >= len(models):
+                        self.pick_connection_model(*others[pick - len(models)])
+                        return None
                     # a typed name was asked for as it is: not asked about again
                     arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
                     if isinstance(pick, str):
-                        self.model_cache.setdefault(
-                            (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base")), []).append(pick)
+                        self.model_cache.setdefault(models_scope(self.agent.cfg), []).append(pick)
                 else:
                     self.say("/model NAME switches to another model.", "dim")
             elif arg != self.agent.cfg.get("model"):
@@ -3123,21 +3130,44 @@ class Interactive:
                          "dim")
             return
 
-    def models(self) -> list[str]:
+    def pick_connection_model(self, cid: str, name: str) -> None:
+        try:
+            cfg = connections.picker_config(cid, self.cwd)
+            models = self.models(cfg)
+            current = cfg.get("model")
+            if not models and current:
+                models = [current]
+            rows = [(m, "default" if m == current else "") for m in models]
+            pick = self.select(name, rows, initial=models.index(current) if current in models else 0,
+                               subtitle="The next message sends this session’s history to this connection.",
+                               typed=("Use “{}”", "a name the service did not list"))
+            if pick is None:
+                return
+            model = pick if isinstance(pick, str) else models[pick]
+            connections.switch_session(self.agent, cid, model)
+        except (ValueError, SessionBusy, OSError) as exc:
+            self.say(str(exc), "err")
+            return
+        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+        self.say(f"Model: {model} · {name} · this session only")
+        self.status_cmd.trigger()
+
+    def models(self, cfg: dict[str, Any] | None = None) -> list[str]:
         """The models to pick from. A saved list is served as it is (Settings edits show at once, before the
         per-process cache); otherwise a gateway's list can take seconds: the screen says it is being fetched (and
         what is typed meanwhile does not end up in the picker's filter); it is fetched once per API."""
-        saved = connections.saved_models(self.agent.cfg)
+        cfg = self.agent.cfg if cfg is None else cfg
+        saved = connections.saved_models(cfg)
         if saved is not None:
             return list(saved)
-        key = (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))
+        key = models_scope(cfg)
         if self.model_cache.get(key):
             return self.model_cache[key]
-        if models_key(self.agent.cfg) in _models_seen:           # fetched at the start, in the background
-            self.model_cache[key] = models_now(self.agent.cfg)
+        if models_key(cfg) in _models_seen:           # fetched at the start, in the background
+            self.model_cache[key] = models_now(cfg)
             return list(self.model_cache[key])
         try:
-            done, got = self.wait("Listing the models", lambda: list_models(self.agent.cfg))
+            done, got = self.wait("Listing the models", lambda: list_models(cfg))
         except Exception as exc:  # noqa: BLE001
             _, message = connections.discovery_error(exc)
             self.say(message, "err")

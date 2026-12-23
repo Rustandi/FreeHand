@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, ui
+from freehand import attachments, connections, export, hooks, inputs, questions, session, ui
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -453,7 +453,7 @@ class Controller:
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
-                "connection": cfg.get("connection_id") or "current",
+                "connection": connections.profile_id(cfg, session.load_settings()) or f"session:{self.dir.name}",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
@@ -1315,6 +1315,19 @@ class Controller:
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
+        if key == "connection":
+            if not isinstance(value, dict):
+                raise ControlError("Choose a connection and model.")
+            with self.lock:
+                self.idle()
+                self.suggestions.cancel()
+                try:
+                    connections.switch_session(self.agent, value.get("id"), value.get("model"))
+                except (ValueError, SessionBusy) as exc:
+                    raise ControlError(str(exc)) from None
+                self.mine()
+                self.emit({"type": "connection_changed", "state": self.state()})
+            return
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
