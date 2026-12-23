@@ -1,19 +1,22 @@
 """Google AI through the signed-in Antigravity CLI. No OAuth material passes through Freehand."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 from typing import Any
 import uuid
 
 try:
-    from . import cli_auth, osutil
+    from . import cli_auth, imagefiles, osutil
 except ImportError:
     import cli_auth
+    import imagefiles
     import osutil
 
 LABEL = "Google AI (Antigravity)"
@@ -96,7 +99,7 @@ def verify() -> list[str]:
     return names
 
 
-# The CLI accepts a single text message, not native tool history. Ask it for one structured assistant
+# The CLI accepts a single prompt, not native tool history. Ask it for one structured assistant
 # message; only Freehand can execute a command. Do not interpret arbitrary assistant text as a tool call.
 _AGENT = """---
 name: freehand
@@ -121,7 +124,13 @@ def response(raw: bytes, body: dict) -> dict:
         result = last["result"]
         if last["event"] != "result" or result["status"] != "SUCCESS":
             raise ValueError
-        reply = result["structured_output"]
+        return assistant(result["structured_output"], body, result.get("usage") or {})
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise cli_auth.Error("Antigravity did not return a valid reply. Check `agy models` and `agy usage`.") from None
+
+
+def assistant(reply: dict, body: dict, usage: dict) -> dict:
+    try:
         text = reply["content"]
         if not isinstance(text, str) or set(reply) - {"content", "bash"}:
             raise ValueError
@@ -137,7 +146,6 @@ def response(raw: bytes, body: dict) -> dict:
                                      "function": {"name": "bash", "arguments": json.dumps(args)}}]
         elif not text.strip():
             raise ValueError
-        usage = result.get("usage") or {}
         return {"output": output, "status": "completed", "model": body["model"], "usage": {
             "input_tokens": int(usage.get("input_tokens", 0)), "output_tokens": int(usage.get("output_tokens", 0)),
             "input_tokens_details": {"cached_tokens": int(usage.get("cache_read_tokens", 0))},
@@ -147,16 +155,142 @@ def response(raw: bytes, body: dict) -> dict:
         raise cli_auth.Error("Antigravity did not return a valid reply. Check `agy models` and `agy usage`.") from None
 
 
+def prompt(items: list[dict]) -> tuple[str, list[dict]]:
+    """Keep the editable chat history intact. Only ACP image blocks carry pixels, never transcript text."""
+    lines, images = [], []
+    size = 0
+    for item in items:
+        content = item.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append(part)
+                    continue
+                if item.get("role") != "user" or not isinstance(part, dict) or part.get("type") != "image_url":
+                    raise cli_auth.Error("Antigravity expects text or an attached user image.")
+                url = part.get("image_url")
+                url = url.get("url") if isinstance(url, dict) else url
+                if not isinstance(url, str) or not url.startswith("data:image/"):
+                    raise cli_auth.Error("Attach the image to Antigravity directly instead of using a remote URL.")
+                header, _, data = url.partition(";base64,")
+                try:
+                    raw = base64.b64decode(data, validate=True)
+                except ValueError:
+                    raise cli_auth.Error("Invalid Antigravity image encoding.") from None
+                mime = imagefiles.image_mime(raw)
+                if not mime or header != "data:" + mime:
+                    raise cli_auth.Error("Antigravity requires a PNG, JPEG, GIF or WebP image with a matching type.")
+                size += len(raw)
+                if len(raw) > 20 * 1024**2 or size > 30 * 1024**2:
+                    raise cli_auth.Error("Antigravity accepts up to 20 MiB per image and 30 MiB per prompt.")
+                images.append({"type": "image", "mimeType": mime, "data": data})
+                parts.append({"type": "image", "attachment": len(images)})
+            item = {**item, "content": parts}
+        lines.append(json.dumps(item, ensure_ascii=False))
+    return "\n".join(lines), images
+
+
+def exchange(proc: Any, cwd: str, model: str, blocks: list[dict]) -> tuple[str, dict]:
+    """One fresh ACP session per replay. Only assistant text belongs in the reply, never thought chunks."""
+    chunks = []
+
+    def call(rid: int, method: str, **params: Any) -> dict:
+        request = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+        proc.stdin.write(json.dumps(request).encode() + b"\n")
+        proc.stdin.flush()
+        for line in proc.stdout:
+            msg = json.loads(line)
+            if "method" not in msg:
+                if msg.get("id") != rid:
+                    raise ValueError
+                if (msg.get("error") or {}).get("code") == -32000:
+                    remember(False)
+                    raise cli_auth.Error(SIGN_IN, 401)
+                return msg["result"]
+            if "id" in msg:
+                # This adapter grants no filesystem, terminal or tool permissions to the ACP server.
+                raise cli_auth.Error("Antigravity requested an unavailable client operation.")
+            if method != "session/prompt" or msg["method"] != "session/update":
+                continue
+            if msg["params"]["sessionId"] != params["sessionId"]:
+                continue
+            update = msg["params"]["update"]
+            if update["sessionUpdate"] == "agent_message_chunk" and update["content"]["type"] == "text":
+                chunks.append(update["content"]["text"])
+            elif update["sessionUpdate"] == "tool_call":
+                raise cli_auth.Error("Antigravity tried to use a built-in tool instead of Freehand's tools.")
+        raise ValueError
+
+    init = call(1, "initialize", protocolVersion=1, clientCapabilities={})
+    if not init["agentCapabilities"].get("promptCapabilities", {}).get("image"):
+        raise cli_auth.Error("Update Antigravity CLI to a version with ACP image support.")
+    sid = call(2, "session/new", cwd=cwd, mcpServers=[])["sessionId"]
+    call(3, "session/set_model", sessionId=sid, modelId=model)
+    result = call(4, "session/prompt", sessionId=sid, prompt=blocks)
+    if result["stopReason"] != "end_turn":
+        raise cli_auth.Error("Antigravity stopped before completing the image request.")
+    return "".join(chunks).strip(), result.get("usage") or {}
+
+
+def image_request(agent: Any, args: list[str], cwd: str, body: dict, blocks: list[dict], key: str,
+                  timeout: float) -> dict:
+    agent._check_cancel()
+    try:
+        with osutil.popen([*args, "acp", "--agent", "freehand", "--stdio"], cwd=cwd, env=environment(),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            expired = threading.Event()
+
+            def expire() -> None:
+                expired.set()
+                osutil.kill_tree(proc)
+
+            timer = threading.Timer(timeout, expire)
+            agent._set_abort(lambda: osutil.kill_tree(proc))
+            timer.start()
+            try:
+                text, usage = exchange(proc, cwd, body["model"], blocks)
+            finally:
+                timer.cancel()
+                agent._set_abort(None)
+                osutil.kill_tree(proc)
+                agent._check_cancel()
+                if expired.is_set():
+                    raise cli_auth.Error("Antigravity timed out.", 408)
+        # A plain response is displayable, but never execute a command outside the request's envelope.
+        reply = {"content": text}
+        if key in text:
+            envelope = json.loads(text.removeprefix("```json").removeprefix("```").removesuffix("```"))
+            if not isinstance(envelope, dict) or set(envelope) != {key}:
+                raise ValueError
+            reply = envelope[key]
+        return assistant(reply, body, {"input_tokens": usage.get("inputTokens", 0),
+                                       "output_tokens": usage.get("outputTokens", 0),
+                                       "cache_read_tokens": usage.get("cachedReadTokens", 0),
+                                       "thinking_tokens": usage.get("thoughtTokens", 0)})
+    except (OSError, KeyError, AttributeError, ValueError, TypeError):
+        raise cli_auth.Error("Antigravity image request failed. Check `agy acp --help` and `agy models`.") from None
+
+
 def request(agent: Any, body: dict, timeout: float) -> dict:
-    if any(isinstance(item.get("content"), list) for item in body["items"]):
-        raise cli_auth.Error("Antigravity CLI accepts text only. Remove images or switch providers.")
-    history = "\n".join(json.dumps(item, ensure_ascii=False) for item in body["items"])
-    data = json.dumps({"event": "user", "message": {"content": history}}).encode() + b"\n"
+    history, images = prompt(body["items"])
     with tempfile.TemporaryDirectory() as cwd:
         args = signed_in(cwd)
         path = Path(cwd) / ".agents" / "agents" / "freehand.md"
         path.parent.mkdir(parents=True)
-        path.write_text(_AGENT + body["prompt"], encoding="utf-8")
+        instructions = _AGENT + body["prompt"]
+        if images:
+            # ACP has no --json-schema. Bind the response schema to this request so a JSON example
+            # in an image or a quoted assistant message isn't mistaken for a command.
+            key = "freehand_" + uuid.uuid4().hex[:12]
+            envelope = {"type": "object", "properties": {key: schema(body["tools"])}, "required": [key]}
+            instructions += "\n\nReturn only JSON matching this response schema:\n" + json.dumps(envelope)
+        path.write_text(instructions, encoding="utf-8")
+        if images:
+            agent._last_transport = "antigravity-acp"
+            blocks = [{"type": "text", "text": history}, *images]
+            return image_request(agent, args, cwd, body, blocks, key, timeout)
+        data = json.dumps({"event": "user", "message": {"content": history}}).encode() + b"\n"
         args.extend(["--agent", "freehand", "--disable-slash-commands", "--model", body["model"],
                      "--input-format", "stream-json", "--output-format", "stream-json",
                      "--json-schema", json.dumps(schema(body["tools"]))])

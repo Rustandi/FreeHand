@@ -1763,7 +1763,8 @@ class Antigravity(Chat):
         # A summary request adds its own output cap, which the CLI cannot set.
         if not agy.valid(agent.cfg if agent.tools else {**agent.cfg, "max_output_tokens": None}):
             raise HTTPStatusError(0, agy.CONFIG_ERROR)
-        body = {"model": agent.cfg["model"], "prompt": agent.prompt, "items": agent.items, "tools": agent.tools}
+        items = self.normalize_parts(imagefiles.outgoing(agent, self.name))
+        body = {"model": agent.cfg["model"], "prompt": agent.prompt, "items": items, "tools": agent.tools}
         agent.sending(body, "items")
         agent._last_transport = "antigravity-cli"
         try:

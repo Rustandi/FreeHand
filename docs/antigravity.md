@@ -24,8 +24,12 @@ from `freehand login gemini` (API key) and `freehand login vertex` (Google Cloud
 
 - Requests count toward Antigravity usage. `freehand check --provider antigravity` sends a real task and runs a
   shell command in a temporary directory. Verification and model listing do not send a prompt.
-- Freehand uses [headless mode](https://antigravity.google/docs/cli/headless/) in a temporary workspace with a
-  custom agent that excludes default tools. Freehand executes structured bash requests with your permissions.
+- Text-only requests use [headless mode](https://antigravity.google/docs/cli/headless/). When the transcript
+  includes images, Freehand uses [Antigravity ACP](https://antigravity.google/docs/acp/) to send the images
+  directly to the selected model. Attach PNG, JPEG, GIF or WebP files rather than remote URLs. ACP limits
+  attachments to 20 MiB each and 30 MiB total across the replayed conversation.
+- Both paths use a custom agent in a temporary workspace with default tools excluded. Freehand executes
+  structured bash requests with your permissions.
   The CLI may retain its own conversation history in addition to Freehand's session files.
 - Each call replays the current transcript as role-labeled text, including edits and tool results. This is not native
-  chat history. The CLI returns the answer as a whole. Image attachments and `max_output_tokens` are not supported.
+  chat history. Freehand returns the answer as a whole. `max_output_tokens` is not supported.
