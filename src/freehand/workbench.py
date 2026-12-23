@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, attachments, gitpaths, limits, safepath, session, workbench_state
-from freehand.runtime import auth, osutil
+from freehand.runtime import auth, osutil, providers
 from freehand.terminals import Terminal
 
 
@@ -352,7 +352,6 @@ def validate_advanced(values: dict) -> None:
             require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env),
                     "Choose the environment variable containing the gateway key.")
         elif key == "provider":
-            from freehand.runtime import providers
             require(value in providers.PROVIDERS, "Unknown provider.")
         elif key == "auth":
             require(value in ("auto", "chatgpt", "api_key", "google", "none"), "Unknown authentication method.")
@@ -518,7 +517,7 @@ class Workbench:
             return {"values": {k: v for k, v in settings.items() if k in ADVANCED},
                     "defaults": {"models": session.DEFAULT_MODELS,
                                  "reasoning_effort": session.DEFAULT_CONFIG["reasoning_effort"]},
-                    "providers": ["openai-responses", "openai-chat", "anthropic", "copilot", "claude-agent"]}
+                    "providers": list(providers.PROVIDERS)}
         if action == "skills":
             root = auth.home() / "skills"
             rows = []

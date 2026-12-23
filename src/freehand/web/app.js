@@ -6060,7 +6060,7 @@ function brandTile(names, initial) {
 // Kimi's coloured mark has a black K lost on a dark page: Moonshot's one-colour mark takes the text's colour
 const serviceBrand = (id) => ({ chatgpt: "openai", anthropic: "claude", "claude-agent": "claude",
   kimi: "moonshot", "kimi-cn": "moonshot",
-  vertex: "vertexai" })[id]
+  antigravity: "gemini", vertex: "vertexai" })[id]
   || String(id || "").replace(/-cn$/, "");
 // a service's tile: its brand, with the service named on it for styles that want it
 function serviceTile(id, initial) {

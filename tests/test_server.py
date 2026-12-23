@@ -545,7 +545,7 @@ def test_settings_are_changed_from_the_page_and_a_saved_key_is_never_sent_back(c
     status, shown = client.request("/api/settings")
     assert status == 200
     primary = [c["id"] for c in shown["credentials"] if c.get("primary")]
-    assert primary == ["chatgpt", "claude-agent", "copilot", "openai", "anthropic"]
+    assert primary == ["chatgpt", "claude-agent", "antigravity", "copilot", "openai", "anthropic"]
     assert {"deepseek", "openrouter", "gemini"}.issubset({c["id"] for c in shown["credentials"]})
     assert not any(c["present"] for c in shown["credentials"]) and client.request("/api/state")[1]["ready"] is False
 

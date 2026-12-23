@@ -520,11 +520,12 @@ class Hub:
         rows = [{"id": "chatgpt", "label": "ChatGPT", "present": signed_in, "source": "sign-in" if signed_in else "",
                  "detail": str(acct.get("email") or acct.get("plan") or "") if signed_in else "", "primary": True}]
         rows[0]["name"] = "ChatGPT"
-        from freehand.runtime import claude, copilot
-        ready = claude.verified() and not claude.problem({})
-        rows.append({"id": providers.CLAUDE_AGENT, "name": "Claude Code", "label": "Claude Code",
-                     "present": ready, "source": "sign-in" if ready else "", "detail": "Claude Code subscription",
-                     "provider": providers.CLAUDE_AGENT, "primary": True})
+        from freehand.runtime import copilot
+        for name, account in session.CLI_SIGNINS.items():
+            ready = account.verified() and not account.problem({})
+            rows.append({"id": name, "name": account.LABEL, "label": account.LABEL, "present": ready,
+                         "source": "sign-in" if ready else "", "detail": account.ACCOUNT,
+                         "provider": name, "primary": True})
         ready = copilot.ready()
         rows.append({"id": "copilot", "name": "GitHub Copilot", "label": "GitHub Copilot",
                      "present": ready, "source": "sign-in" if ready else "",
@@ -555,7 +556,7 @@ class Hub:
         except Exception:                       # a provider this version does not know: not one of the rows
             return None
         base = str(s.get("api_base") or own).rstrip("/")
-        if name in (providers.COPILOT, providers.CLAUDE_AGENT):
+        if name in (providers.COPILOT, *session.CLI_SIGNINS):
             return name
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
@@ -588,8 +589,9 @@ class Hub:
             raise ApiError(400, "No key was given.")
         _, provider, env = KEYS[service]
         store = auth.Store()
-        from freehand.runtime import claude, copilot
-        others = (session.load_settings().get("provider") == providers.CLAUDE_AGENT or claude.verified()
+        from freehand.runtime import copilot
+        others = (session.load_settings().get("provider") in session.CLI_SIGNINS
+                  or any(c.verified() for c in session.CLI_SIGNINS.values())
                   or store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values()))
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
@@ -598,7 +600,7 @@ class Hub:
 
     def use_service(self, service: str) -> None:
         """Make an already-configured built-in service (or chatgpt) the default for new sessions."""
-        if service in (providers.COPILOT, providers.CLAUDE_AGENT):
+        if service in (providers.COPILOT, *session.CLI_SIGNINS):
             session.set_default_provider(service)
             return
         if service == "chatgpt":
@@ -1231,15 +1233,17 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
-            if data.get("service") == providers.CLAUDE_AGENT:
-                from freehand.runtime import claude, copilot
+            service = str(data.get("service"))
+            if service in session.CLI_SIGNINS:
+                from freehand.runtime import cli_auth
+                account = session.CLI_SIGNINS[service]
                 if data.get("key"):
-                    raise ApiError(400, "Claude Code does not accept an API key here.")
+                    raise ApiError(400, account.CONFIG_ERROR)
                 try:
-                    claude.verify()
-                except copilot.CopilotError as exc:
+                    account.verify()
+                except cli_auth.Error as exc:
                     raise ApiError(400, str(exc)) from None
-                return {"signin": {"service": providers.CLAUDE_AGENT, "done": True}}
+                return {"signin": {"service": service, "done": True}}
             if data.get("service") == "copilot":
                 return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),

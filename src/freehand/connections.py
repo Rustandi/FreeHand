@@ -20,8 +20,8 @@ def config_of(settings: dict) -> dict:
 
 
 def label(config: dict) -> str:
-    if config.get("provider") == providers.CLAUDE_AGENT:
-        return "Claude Code"
+    if config.get("provider") in session.CLI_SIGNINS:
+        return session.CLI_SIGNINS[config["provider"]].LABEL
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
     if config.get("gateway"):
@@ -93,9 +93,9 @@ def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[
 
 def credential(config: dict) -> dict:
     prov = providers.get(config.get("provider") or providers.RESPONSES)
-    if prov.name == providers.CLAUDE_AGENT:
-        from freehand.runtime import claude
-        ready = claude.verified() and not claude.problem(config)
+    if prov.name in session.CLI_SIGNINS:
+        account = session.CLI_SIGNINS[prov.name]
+        ready = account.verified() and not account.problem(config)
         return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot
@@ -148,8 +148,8 @@ def overview() -> dict:
     presets[:0] = [
         {"id": "custom", "name": "Custom compatible service", "config": {"provider": providers.CHAT,
          "auth": "api_key"}},
-        {"id": providers.CLAUDE_AGENT, "name": "Claude Code",
-         "config": {"provider": providers.CLAUDE_AGENT, "auth": "auto"}},
+        *({"id": name, "name": account.LABEL, "config": {"provider": name, "auth": "auto"}}
+          for name, account in session.CLI_SIGNINS.items()),
         {"id": "copilot", "name": "GitHub Copilot", "config": {"provider": providers.COPILOT, "auth": "auto"}},
         {"id": "chatgpt", "name": "ChatGPT sign-in", "config": {"provider": providers.RESPONSES,
          "auth": "chatgpt"}},
@@ -170,9 +170,9 @@ def validate(config: Any) -> dict:
     config.setdefault("provider", providers.RESPONSES)
     require(config.get("auth") != "none" or config["provider"] != providers.ANTHROPIC,
             "Anthropic Messages currently requires an API key; use an API-key connection.")
-    if config["provider"] == providers.CLAUDE_AGENT:
-        from freehand.runtime import claude
-        require(claude.valid(config), claude.CONFIG_ERROR)
+    if config["provider"] in session.CLI_SIGNINS:
+        account = session.CLI_SIGNINS[config["provider"]]
+        require(account.valid(config), account.CONFIG_ERROR)
     if config["provider"] == providers.COPILOT:
         require(config.get("auth") in (None, "auto") and not config.get("gateway")
                 and not config.get("request_extra") and not config.get("max_output_tokens")
@@ -250,8 +250,8 @@ def mutate(request: dict) -> dict:
         require(isinstance(name, str) and 0 < len(name.strip()) <= 80, "Name the connection (1–80 characters).")
         key = request.get("key")
         require(key is None or isinstance(key, str) and 0 < len(key.strip()) <= 20000, "Invalid API key.")
-        require(not (key or request.get("remove_key")) or config["provider"] != providers.CLAUDE_AGENT,
-                "Use Claude Code sign-in instead of saving an API key.")
+        if config["provider"] in session.CLI_SIGNINS:
+            require(not (key or request.get("remove_key")), session.CLI_SIGNINS[config["provider"]].CONFIG_ERROR)
         require(not (key or request.get("remove_key")) or config["provider"] != providers.COPILOT,
                 "Use GitHub Copilot sign-in instead of saving an API key.")
         require(not (key and request.get("remove_key")), "Choose either replacing or removing the key.")
@@ -273,7 +273,7 @@ def mutate(request: dict) -> dict:
             # Custom connections get isolated credentials unless the person explicitly shares a variable (and those
             # signed by an external sign-in take none).
             if (not config.get("api_key_env") and not config.get("gateway") and cid != "current"
-                    and config["provider"] not in (providers.COPILOT, providers.CLAUDE_AGENT)
+                    and config["provider"] not in (providers.COPILOT, *session.CLI_SIGNINS)
                     and config.get("auth") != "google"):
                 config["api_key_env"] = f"FREEHAND_CONNECTION_{cid.upper()}_API_KEY"
             previous = profiles.get(cid)

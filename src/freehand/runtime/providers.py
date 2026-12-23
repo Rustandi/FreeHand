@@ -39,15 +39,18 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles, osutil as _osutil
+    from . import agy, auth as _auth, cli_auth, imagefiles, osutil as _osutil
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
+    import agy
+    import cli_auth
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 CLAUDE_AGENT = "claude-agent"
+ANTIGRAVITY = "antigravity"
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
@@ -1751,11 +1754,39 @@ class ClaudeAgent(Chat):
             agent._resp = None
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, CLAUDE_AGENT: ClaudeAgent}
+class Antigravity(Chat):
+    name = ANTIGRAVITY
+    api_base = agy.BASE
+    api_key_env = None
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        # A summary request adds its own output cap, which the CLI cannot set.
+        if not agy.valid(agent.cfg if agent.tools else {**agent.cfg, "max_output_tokens": None}):
+            raise HTTPStatusError(0, agy.CONFIG_ERROR)
+        body = {"model": agent.cfg["model"], "prompt": agent.prompt, "items": agent.items, "tools": agent.tools}
+        agent.sending(body, "items")
+        agent._last_transport = "antigravity-cli"
+        try:
+            result = agy.request(agent, body, response_timeout(agent))
+        except cli_auth.Error as exc:
+            agent._check_cancel()
+            if exc.status == 401:
+                raise _auth.NeedLogin(agy.SIGN_IN) from None
+            raise HTTPStatusError(0 if exc.status == 400 else exc.status, str(exc)) from None
+        if result["output"]["content"]:
+            agent._on_stream("response.output_text.delta", {"delta": result["output"]["content"]})
+        agent._on_stream("response.output_item.done", {})
+        agent._on_stream("response.completed", {})
+        return result
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot,
+             CLAUDE_AGENT: ClaudeAgent, ANTIGRAVITY: Antigravity}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
-FORMAT_NAMES = {CLAUDE_AGENT: "Claude Agent", RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages",
+FORMAT_NAMES = {CLAUDE_AGENT: "Claude Agent", ANTIGRAVITY: "Antigravity",
+                RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages",
                 CHAT: "Chat Completions"}
 _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
 _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -1968,9 +1999,11 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
     if src == dst and src in PROVIDERS:
         return items
     to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
-               CHAT: chat_to_responses, COPILOT: chat_to_responses, CLAUDE_AGENT: chat_to_responses}.get(src)
+               CHAT: chat_to_responses, COPILOT: chat_to_responses, CLAUDE_AGENT: chat_to_responses,
+               ANTIGRAVITY: chat_to_responses}.get(src)
     from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
-                 CHAT: responses_to_chat, COPILOT: responses_to_chat, CLAUDE_AGENT: responses_to_chat}.get(dst)
+                 CHAT: responses_to_chat, COPILOT: responses_to_chat, CLAUDE_AGENT: responses_to_chat,
+                 ANTIGRAVITY: responses_to_chat}.get(dst)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
 def get(name: str | None) -> Any:

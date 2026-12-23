@@ -13,9 +13,10 @@ import time
 from typing import Any, Callable
 
 try:
-    from . import auth, osutil, pylaunch
+    from . import auth, cli_auth, osutil, pylaunch
 except ImportError:
     import auth
+    import cli_auth
     import osutil
     import pylaunch
 
@@ -23,10 +24,8 @@ IDLE_SECONDS = 60
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
 
 
-class CopilotError(Exception):
-    def __init__(self, message: str, status: int = 400):
-        super().__init__(message)
-        self.status = status
+class CopilotError(cli_auth.Error):
+    pass
 
 
 def available() -> bool:

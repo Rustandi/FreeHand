@@ -17,13 +17,15 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata, safepath
-from freehand.runtime import auth, imagefiles, osutil, providers
+from freehand.runtime import agy, auth, claude, imagefiles, osutil, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
+CLI_SIGNINS = {providers.CLAUDE_AGENT: claude, providers.ANTIGRAVITY: agy}
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto", providers.CLAUDE_AGENT: "opus"}
+                  providers.COPILOT: "auto", providers.CLAUDE_AGENT: "opus",
+                  providers.ANTIGRAVITY: "gemini-4-neon-high"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -253,8 +255,9 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
     if config.get("provider") == providers.CLAUDE_AGENT:
-        from freehand.runtime import claude
         return claude.efforts(name)
+    if config.get("provider") == providers.ANTIGRAVITY:
+        return []  # Each reasoning level is a distinct model slug in `agy models`.
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -402,9 +405,8 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
-    if name == providers.CLAUDE_AGENT:
-        from freehand.runtime import claude
-        return claude.problem(cfg)
+    if name in CLI_SIGNINS:
+        return CLI_SIGNINS[name].problem(cfg)
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         if not copilot.available():

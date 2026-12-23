@@ -1,19 +1,20 @@
 """Claude Code owns the login. Only the adapter imports Anthropic's optional Agent SDK."""
 from __future__ import annotations
 
-import contextlib
 import importlib.util
 import os
-import shutil
 import sys
-from pathlib import Path
 
 try:
-    from . import auth, copilot
+    from . import cli_auth, copilot
 except ImportError:
-    import auth
+    import cli_auth
     import copilot
 
+LABEL = "Claude Code"
+ACCOUNT = "Claude Code subscription"
+LOGIN = "claude auth login"
+LOGOUT = "claude auth logout"
 STATUS_FILE = "claude-agent-verified"
 SIGN_IN = "Sign in to a Claude subscription with `claude auth login`, then run `freehand login claude`."
 INSTALL = 'Install Claude Code 2.1.248+ and "freehand-ai[claude-agent]", then run `claude auth login`.'
@@ -28,16 +29,7 @@ def valid(cfg: dict) -> bool:
 
 
 def executable() -> str | None:
-    # Finder does not inherit the shell's PATH. Never search relative to a project for a login helper.
-    dirs = [d for d in os.get_exec_path() if os.path.isabs(d)]
-    dirs.append(str(Path.home() / ".local" / "bin"))
-    if os.name != "nt":
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"])
-    for directory in dirs:
-        found = shutil.which(os.path.join(directory, "claude"))
-        if found:
-            return found
-    return None
+    return cli_auth.executable("claude")
 
 
 def problem(cfg: dict) -> str | None:
@@ -48,19 +40,9 @@ def problem(cfg: dict) -> str | None:
     return None
 
 
-def verified() -> bool:
-    # Only a record of the last successful check, never an account identifier or a credential.
-    return (auth.home() / STATUS_FILE).is_file()
-
-
-def remember(ok: bool) -> None:
-    # A read-only home must not mask a sign-in failure or interrupt an otherwise usable session.
-    path = auth.home() / STATUS_FILE
-    with contextlib.suppress(OSError):
-        if ok:
-            path.touch(mode=0o600)
-        else:
-            path.unlink(missing_ok=True)
+_verification = cli_auth.Verification(STATUS_FILE)
+verified = _verification.verified
+remember = _verification.remember
 
 
 class Bridge(copilot.Bridge):
