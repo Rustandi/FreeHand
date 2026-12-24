@@ -1485,7 +1485,7 @@ class Agent:
                          cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
             return
         m["model_calls"] += 1
-        measured = self.cfg.get("provider") in (_providers.COPILOT, _providers.CLAUDE_AGENT)
+        measured = self.cfg.get("provider") in (_providers.COPILOT, _providers.CLAUDE_AGENT, _providers.ANTIGRAVITY)
         context = resp.get("_provider_context_tokens") if measured else None
         m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
         self.context_est = None
