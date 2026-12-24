@@ -285,6 +285,10 @@ def request(agent: Any, body: dict, timeout: float) -> dict:
             key = "freehand_" + uuid.uuid4().hex[:12]
             envelope = {"type": "object", "properties": {key: schema(body["tools"])}, "required": [key]}
             instructions += "\n\nReturn only JSON matching this response schema:\n" + json.dumps(envelope)
+        else:
+            # --json-schema is delivered through the CLI's own `finish` tool. Without it the model is asked to call a
+            # tool it does not have, and the run ends in SUCCESS with no structured_output.
+            instructions = instructions.replace("tools: []", "tools: [finish]", 1)
         path.write_text(instructions, encoding="utf-8")
         if images:
             agent._last_transport = "antigravity-acp"

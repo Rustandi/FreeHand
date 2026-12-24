@@ -98,7 +98,9 @@ def test_tool_round_trip_and_compaction(account, monkeypatch, tmp_path):
             assert args[0] == "fake-agy" and "--disable-slash-commands" in args
             assert "question" not in str(args) and "--dangerously-skip-permissions" not in args
             self.path = Path(cwd) / ".agents" / "agents" / "freehand.md"
-            assert "excludeDefaultComponents: true" in self.path.read_text() and "tools: []" in self.path.read_text()
+            contents = self.path.read_text(encoding="utf-8")
+            # The CLI returns structured_output only when the agent may call its built-in finish tool.
+            assert "excludeDefaultComponents: true" in contents and "tools: [finish]" in contents
             settings = json.loads(args[args.index("--settings") + 1])
             assert settings["toolPermission"] == "strict" and settings["modelProvider"] == ""
             self.schema = json.loads(args[args.index("--json-schema") + 1])
