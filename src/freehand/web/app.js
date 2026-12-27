@@ -10,6 +10,7 @@ const el = (tag, cls, text) => {
   return node;
 };
 const ICONS = {
+  filter: "M3 6h18M6 12h12M9 18h6",
   menu: "M4 7h16M4 12h16M4 17h16", more: "M5 12h.01M12 12h.01M19 12h.01", send: "M12 19V5M5 12l7-7 7 7",
   moreVertical: "M12 5h.01M12 12h.01M12 19h.01", overview: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5",
   stop: "M8.5 8.5h7v7h-7z", close: "M6 6l12 12M18 6L6 18", check: "M5 12.5l4.5 4.5L19 7.5",
@@ -203,6 +204,10 @@ const saveBlob = (blob, name) => {
   saveURL(url, name);
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 };
+// Where the page is. A project is the place from the moment it is chosen, before its sessions and state have come
+// (view.cwd follows when they do). A service that took seconds to answer left the page naming the project before,
+// as if the click had not been taken.
+const place = () => view.going ? view.going.cwd : view.cwd;
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
@@ -242,11 +247,11 @@ function placeToasts() {
 // Over the page itself a notice is centred on the conversation, not the window, and stands above the composer when
 // that is at the foot: what the person is typing, and the keys under it, stay in sight. Over a dialog, the foot.
 function clearOfComposer(page) {
-  const host = toastHost, dock = $("dock").getBoundingClientRect();
+  const host = toastHost, dock = $("dock").getBoundingClientRect(), field = $("composer").getBoundingClientRect();
   host.style.removeProperty("--toast-x");
   host.style.removeProperty("--toast-bottom");
   if (!page || !host.childElementCount || !dock.width) return;
-  host.style.setProperty("--toast-x", `${Math.round(dock.left + dock.width / 2)}px`);
+  host.style.setProperty("--toast-x", `${Math.round(field.left + field.width / 2)}px`);
   const foot = host.getBoundingClientRect();
   if (dock.bottom <= foot.top - 8) return;            // the welcome page: the composer is mid-window, the foot free
   const latest = $("latest"), top = latest.hidden ? dock.top : latest.getBoundingClientRect().top;
@@ -432,7 +437,8 @@ const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 function fitEffort(effort, offered) {
   if (!offered?.length || offered.includes(effort)) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
+  const choices = offered.filter((e) => e !== "none" && e !== "persistent");
+  if (!choices.length) return offered.includes("none") ? "none" : effort;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
   return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
     && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
@@ -811,7 +817,7 @@ const PACE = { min: 45, max: 900, catchup: 1.2 };     // characters a second; se
 let pacer = 0, pacedAt = 0;
 
 function paced(node, draw, end) {
-  const p = { node, draw, end, raw: "", shown: 0, drawn: 0, budget: 0, closed: false };
+  const p = { node, draw, end, raw: "", shown: 0, drawn: 0, due: 0, budget: 0, closed: false };
   view.paced.add(p);
   return p;
 }
@@ -865,8 +871,16 @@ function paceFrame(now) {
       p.end();
       continue;
     }
-    if (p.shown !== p.drawn) { p.drawn = p.shown; p.draw(p.raw.slice(0, p.shown)); }
-    more ||= p.shown < p.raw.length;
+    if (p.shown !== p.drawn && now >= p.due) {
+      const began = performance.now();
+      p.drawn = p.shown;
+      p.draw(p.raw.slice(0, p.shown));
+      // A draw goes over all of the text so far, so on a long reply or a slow machine it would fill every frame and
+      // leave none for scrolling or typing: it waits three times as long as it took, a quarter of the time at most.
+      const ended = performance.now();
+      p.due = ended + 3 * (ended - began);
+    }
+    more ||= p.shown < p.raw.length || p.shown !== p.drawn;
   }
   if (stick) toBottom(); else syncLatest();
   if (more) pace(); else pacedAt = 0;
@@ -985,7 +999,7 @@ function workBody() {
 }
 
 function foldRun(nodes, took, live = false) {
-  let box = nodes.find((n) => n.matches(".turn.live")) || null;
+  let box = nodes.find((n) => n.matches(".turn.live, .turn.part")) || null;
   const all = [...(box ? box.lastChild.children : []), ...nodes.filter((n) => n !== box)]
     .sort((a, b) => seqOf(a) - seqOf(b));
   const lastOf = (selector) => all.reduce((at, node, i) => (node.matches(selector) ? i : at), -1);
@@ -1009,6 +1023,7 @@ function foldRun(nodes, took, live = false) {
   // The turn is the only group disclosure; its steps remain individually inspectable.
   for (const run of box.lastChild.children) if (run.matches(".work.cmds")) run.open = true;
   box.classList.toggle("live", live);
+  box.classList.remove("part");
   const head = box.firstChild;
   const label = el("span", live ? "shimmer" : "", live ? liveLabel()
     : took >= 1 ? `Worked for ${duration(took)}` : "Worked");
@@ -1024,6 +1039,7 @@ function foldRun(nodes, took, live = false) {
   if (stopped) head.append(el("span", "n", `${stopped} stopped`));
   if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
   if (live) drawRetry();
+  return box;
 }
 
 // While the model works: the stretch since the person's latest message folds as it grows.
@@ -1037,6 +1053,18 @@ function foldLive() {
   const stick = nearBottom();
   foldRun(nodes, 0, true);
   if (stick) toBottom();
+}
+
+// A message sent while the model worked comes in: the stretch before it is over, though the turn is not (part). It
+// folds above the message as it will once the turn is over: what the model said on the way and its commands, in order.
+function foldPart() {
+  const nodes = [];
+  let n = (view.replayRoot || log).lastElementChild;
+  for (; n && !n.matches(".you"); n = n.previousElementSibling) {
+    if (n.matches(".turn:not(.live)")) return;
+    if (n !== view.working) nodes.unshift(n);
+  }
+  foldRun(nodes, n ? (view.clock - Number(n.dataset.at)) / 1000 : 0)?.classList.add("part");
 }
 
 // The line a turn's work folds into, there from the moment the model starts: it says the model is working and for
@@ -1071,7 +1099,9 @@ function drawRetry() {
     const title = el("div", "retry-title");
     const label = el("span", "retry-label");
     label.setAttribute("role", "status");
-    title.append(label, el("span", "retry-count"), el("span", "retry-countdown"));
+    const mark = el("span", "mark");
+    mark.append(icon("alert"));
+    title.append(mark, label, el("span", "retry-count"), el("span", "retry-countdown"));
     const stopButton = el("button", "link", "Stop");
     stopButton.type = "button";
     stopButton.addEventListener("click", () => stop());
@@ -1145,7 +1175,7 @@ function foldTurn(end = view.clock) {
   let nodes = [];
   let last = null;                                    // the nodes after the turn's last message from the person
   let start = null;                                   // the message that started the turn
-  for (let n = root.lastElementChild; n && !n.matches(".turn:not(.live)"); n = n.previousElementSibling) {
+  for (let n = root.lastElementChild; n && !n.matches(".turn:not(.live, .part)"); n = n.previousElementSibling) {
     if (n === view.working) continue;
     if (!n.matches(".you")) { nodes.unshift(n); continue; }
     // The trailing Working line moves or disappears. Anchor only a visible answer that survives the fold.
@@ -1736,6 +1766,8 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  // A live stream can change the log independently of the last journal snapshot.
+  if (!view.replaying && !["external", "hello", "idle", "flags", "suggestion"].includes(ev.type)) view.replayed = null;
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -1790,10 +1822,8 @@ function showEvent(ev) {
       endGroup();
       if (!view.replaying) removeWaiting(ev);
       if (view.sentPics && !ev.queued && !ev.pics) { ev = { ...ev, pics: view.sentPics }; view.sentPics = null; }
-      if (!ev.queued) {
-        foldTurn(before);
-        view.workDescription = "";
-      }
+      if (ev.queued) foldPart(); else foldTurn(before);
+      view.workDescription = "";
       if (!ev.queued && !view.replaying && view.state && !view.state.busy) {   // sent from another tab
         view.turnStart = Date.now();
         setState({ ...view.state, busy: true, stopping: false });
@@ -1825,7 +1855,6 @@ function showEvent(ev) {
       syncOutbox();
       break;
     }
-    case "connection_changed":
     case "questions_changed":
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
@@ -1975,10 +2004,8 @@ function showEvent(ev) {
       break;
     case "external": {                                // another Freehand process works on this session
       if (view.replaying) break;
-      const top = log.scrollTop, stick = nearBottom();
-      drawHistory(ev.history, atWork(ev.state));
+      followHistory(ev.history, atWork(ev.state));
       setState(ev.state);
-      if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
       refreshChanged();
@@ -2035,12 +2062,19 @@ function showEvent(ev) {
       }
       if (!view.replaying) syncOutbox();
       settle(foldTurn);
+      if (ev.snapshot_warning) add(el("div", "note", ev.snapshot_warning));
       view.workDescription = "";
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
-        const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
+        const failed = ev.status !== "interrupted";
+        const receipt = add(el("div", "receipt " + (failed ? "err" : "")));
+        if (failed) {                                   // the mark alone is red: a paragraph of red is hard to read
+          const mark = el("span", "mark");
+          mark.append(icon("alert"));
+          receipt.append(mark, withLinks(el("span", "said"), text));
+        } else withLinks(receipt, text);
         if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
-          const again = el("button", "link again", "Try again");
+          const again = el("button", "again", "Try again");
           again.type = "button";
           again.title = "Rewind the conversation to before your last message and send it again";
           const { n, text: asked } = view.asked;
@@ -2111,9 +2145,12 @@ function withLinks(node, text) {
 }
 
 function replay(history, busy, root) {
-  Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
-    tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
-    sent: [], asked: null, clock: 0 });
+  if (root !== log) {
+    Object.assign(view, { retry: null, callNodes: new Set(), text: null, tool: null, group: null, editing: null,
+      workDescription: "", paced: new Set(), userMessages: new Set(), sent: [], asked: null, clock: 0 });
+  }
+  view.replayRoot = root;
+  view.replaying = true;
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
@@ -2144,6 +2181,7 @@ function earlierButton(cursor, previews) {
       const page = await api(`/api/sessions/${view.session}?history=recent&before=${encodeURIComponent(cursor)}`);
       if (!current()) return false;
       const fragment = olderFragment(page.history);
+      if (view.replayed) view.replayed = page.history.concat(view.replayed);
       if (page.older) fragment.prepend(earlierButton(page.older, previews.slice(0, page.history[0].n)));
       const anchor = button.nextElementSibling, top = anchor.getBoundingClientRect().top;
       button.replaceWith(fragment);
@@ -2193,7 +2231,54 @@ async function loadThrough(n, wanted = () => true) {
   return false;
 }
 
-function drawHistory(history, busy = false, older = null, previews = []) {
+// The watcher sends the whole journal, even when only the last command has finished. Keep the loaded page,
+// including its open disclosures, images and selection, as long as the events behind it still match.
+function appendHistory(history, busy) {
+  const previous = view.replayed;
+  if (!previous?.length) return false;
+  if (log.querySelector(".earlier")) {
+    const start = history.findIndex((ev) => ev.type === "user" && ev.n === previous[0].n);
+    if (start < 0) return false;
+    history = history.slice(start);
+  }
+  if (history.length < previous.length) return false;
+  const count = previous.length - (view.tool ? 1 : 0);
+  for (let i = 0; i < count; i++) {
+    if (JSON.stringify(previous[i]) !== JSON.stringify(history[i])) return false;
+  }
+  if (view.tool) {
+    const result = history[count];
+    if (result.type !== "tool" || result.name !== previous[count].name ||
+        JSON.stringify(result.args) !== JSON.stringify(view.tool.args)) return false;
+    if (!result.done && busy && history.length === previous.length) return true;
+    const open = view.tool.box.open;
+    endTool(view.tool, result);
+    view.tool.box.open ||= open;
+    view.tool = null;
+    view.workDescription = toolDescription(result.args) || view.workDescription;
+    if (result.at) view.clock = result.at * 1000;
+  }
+  replay(history.slice(previous.length), busy, log);
+  view.replayed = history;
+  if (busy) { ensureLive(); foldLive(); }
+  return true;
+}
+
+function followHistory(history, busy) {
+  const top = log.scrollTop, stick = nearBottom();
+  const position = readingPosition();
+  if (appendHistory(history, busy)) {
+    restoreReading(position);
+    syncLatest();
+    if (!$("findbar").hidden) findMatches(false);
+  } else {
+    drawHistory(history, busy, null, [], false);
+    if (!stick) { view.stuck = false; log.scrollTop = lastScrollTop = top; syncLatest(); }
+  }
+}
+
+function drawHistory(history, busy = false, older = null, previews = [], arriving = true) {
+  view.replayed = history;
   backlog.at = -1;
   clearTimeout(view.retryTimer);
   view.waiting = [];
@@ -2207,9 +2292,9 @@ function drawHistory(history, busy = false, older = null, previews = []) {
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
   toBottom();
-  log.classList.add("arriving");
+  log.classList.toggle("arriving", arriving);
   clearTimeout(view.arriving);
-  view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
+  if (arriving) view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
   findAgain();
 }
 
@@ -3121,8 +3206,11 @@ function drawModel() {
   const next = (view.state ? view.state.pending : view.next) || {};
   const model = next.model || from.model || "", effort = effortNow();
   chip.replaceChildren(modelName(model, modelLabel(model)));
-  const source = modelOrigin(model, pickerName(), hasMultipleSources(view.models));
-  if (source) chip.append(el("span", "source raw", source));
+  const source = modelOrigin(model, pickerName(modelConnection()), hasMultipleSources(view.models));
+  // with one connection saved, its name tells nothing apart; the tooltip still has it
+  const shown = severalConnections() ? source
+    : hasMultipleSources(view.models) ? modelSource(model) : "";
+  if (shown) chip.append(el("span", "source raw", shown));
   const offered = effortsFor(model);
   if (effort && offered.length) {
     const label = el("span", "effort", effortName(effort, offered));
@@ -3158,13 +3246,27 @@ function hint() {
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
 async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
+  // Another choice can arrive while a refresh waits. Asking about the old project before the last choice
+  // settles would make its answer stale and send the first message to the old project.
+  while (cwd === undefined && view.opening) await view.opening.catch(() => {});
   const req = (loadOverview.req = (loadOverview.req || 0) + 1);
-  const where = cwd === undefined ? view.cwd : cwd;
+  const where = (loadOverview.where = cwd === undefined ? view.cwd : cwd);
   const query = new URLSearchParams();
   if (where === null) query.set("no_project", "1");
   else if (where) query.set("cwd", where);
-  const data = await api("/api/state" + (String(query) ? `?${query}` : ""));
-  if (req !== loadOverview.req || !current()) return data;
+  const waiting = (loadOverview.waiting ||= new Map());
+  waiting.set(req, Date.now());
+  let data;
+  try {
+    data = await api("/api/state" + (String(query) ? `?${query}` : ""));
+  } finally {
+    waiting.delete(req);
+  }
+  // An answer is left out when a later one is already shown or the page has since asked about another folder, not
+  // because a later request was made: where an overview takes seconds, requests overlap, and waiting for the last
+  // of them kept a session off the sidebar long after an answer that listed it had arrived (#1083).
+  if (req < (loadOverview.shown || 0) || where !== loadOverview.where || !current()) return data;
+  loadOverview.shown = req;
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
   const previousName = pickerName();
@@ -3194,6 +3296,15 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   drawSessions();
   if (view.sidebar && refreshSidebar) loadSidebarPage();
   return data;
+}
+
+// What the sidebar's timer asks. An answer still on its way is waited for: asking again every three seconds of a
+// server that takes longer than that only gives it more to do. Half a minute on, the answer is taken not to be coming.
+// Each request is waited for by its own age: one that hangs must not hold the timer back once a later one is answered.
+function pollOverview() {
+  const now = Date.now();
+  for (const asked of (loadOverview.waiting || new Map()).values()) if (now - asked < 30000) return;
+  loadOverview(undefined, undefined, false).catch(() => {});
 }
 
 function sessionGroups(data) {
@@ -3514,7 +3625,7 @@ function drawSidebarPage(page) {
     const period = kind === "projects" ? "Recently active" : sidebarPeriod(item, today);
     if (period !== previous) list.append(el("div", "period", period));
     previous = period;
-    list.append(kind === "projects" ? projectHead(item, item.path === view.cwd, true)
+    list.append(kind === "projects" ? projectHead(item, item.path === place(), true)
       : sessionRow(item, when(item.updated)));
   }
   if (page.failed) {
@@ -3596,10 +3707,10 @@ function drawSessionLists() {
   for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project));
   if (!none) appendSessions(conversations, loose);
   drawConversationDot();
-  const shown = recent(projects, RECENT.projects, (p) => p.path === view.cwd);
+  const shown = recent(projects, RECENT.projects, (p) => p.path === place());
   for (const p of shown) {
     const open = !view.folded.has(p.path);
-    const box = el("section", "proj" + (open ? " open" : "") + (p.path === view.cwd ? " here" : ""));
+    const box = el("section", "proj" + (open ? " open" : "") + (p.path === place() ? " here" : ""));
     box.append(projectHead(p, open));
     if (open) appendSessions(box, p);
     list.append(box);
@@ -3767,6 +3878,7 @@ const NEEDS_MODEL = "Connect a model to send this. Your message stays here until
 
 // *still*: the same page drawn again in place (after Settings changed), not a new session arriving: it does not write
 // itself again
+let setupSeen = false;
 function welcome(still = false) {
   const box = el("div", "welcome");
   const brand = el("div", "welcome-brand");
@@ -3780,16 +3892,16 @@ function welcome(still = false) {
   const ready = !view.overview || view.overview.ready;
   if (ready && $("notice").querySelector("[data-needs-model]")) notice("");   // connected: said and done
   if (!ready) {
-    box.append(el("h2", "welcome-title", "Welcome to Freehand"));
+    box.append(el("h2", "welcome-title", "Connect a model to start"));
     // the services as Models offers them, each with its brand; one opens Models on adding it
     const setup = el("div", "setup");
-    setup.append(el("p", "setup-lede", "Pick the service you have an account with to start."));
+    setup.append(el("p", "setup-lede", "Pick the service you have an account with."));
     const tiles = el("div", "setup-tiles");
     for (const [name, detail, tab] of [
       ["ChatGPT", "Use your ChatGPT plan", "chatgpt"],
       ["OpenAI", "API key", "openai"],
       ["Anthropic", "Claude models", "anthropic"],
-      ["More services", "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…", "more"]]) {
+      ["More services", "DeepSeek, Gemini, Kimi…", "more"]]) {
       const tile = el("button", "setup-tile");
       tile.type = "button";
       tile.dataset.service = tab;
@@ -3806,6 +3918,12 @@ function welcome(still = false) {
     }
     setup.append(tiles, el("p", "setup-note", "Freehand talks to the service directly, with your own account or key."));
     box.append(setup);
+    // The page has just been opened and nothing can be sent yet: the cursor does not wait in the message box, though
+    // typing still goes there. Whoever then starts or opens a conversation has it there, as ever.
+    if (!setupSeen) setTimeout(() => {
+      if (box.isConnected && !view.session && document.activeElement === input && !input.value) input.blur();
+    });
+    setupSeen = true;
     return box;
   }
   const title = el("h2", "welcome-title welcome-tagline");
@@ -3818,10 +3936,13 @@ function welcome(still = false) {
   if (view.overview) {                                // the next session's project, or its own persistent folder
     const where = el("button", "chip where");
     where.type = "button";
-    where.title = view.cwd === null ? "Each conversation has its own local folder" : short(view.cwd);
+    const at = place();
+    where.title = at === null ? "Each conversation has its own local folder" : short(at);
     // no project is just a conversation, not a place to "work in"
-    if (view.cwd === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
-    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "", baseName(view.cwd)), icon("chev"));
+    if (at === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
+    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "", baseName(at)), icon("chev"));
+    // chosen, and its sessions and state still on their way: the name is already its own, and shows it is coming
+    if (view.going) { where.classList.add("loading"); where.setAttribute("aria-busy", "true"); }
     where.addEventListener("click", () => pickProject(where));
     box.append(where);
   }
@@ -3867,7 +3988,7 @@ function pickProject(anchor) {
     shown = projects.filter((p) => !q || `${p.name} ${p.path || ""}`.toLowerCase().includes(q));
     list.replaceChildren();
     shown.forEach((p, i) => {
-      const current = p.path === view.cwd;
+      const current = p.path === place();
       const row = el("button", (current ? "current" : "") + (p.path === null ? " loose" : ""));
       row.type = "button";
       row.tabIndex = -1;
@@ -3884,7 +4005,7 @@ function pickProject(anchor) {
       list.append(row);
     });
     if (!shown.length) list.append(el("p", "empty", "No project matches"));
-    at = q ? (shown.length ? 0 : -1) : shown.findIndex((p) => p.path === view.cwd);
+    at = q ? (shown.length ? 0 : -1) : shown.findIndex((p) => p.path === place());
     mark();
   };
   const keys = (event) => {
@@ -3955,7 +4076,7 @@ function restoreImageURLs(images) {
   }
 }
 for (const images of Object.values(draftImages)) restoreImageURLs(images);
-const draftKey = () => view.session || `new:${view.cwd || ""}`;
+const draftKey = () => view.session || `new:${place() || ""}`;
 let draftTimer = 0;
 let draftReady = false;
 const draftsTouched = new Set();                      // only these are this tab's to write: another tab has its own
@@ -4068,13 +4189,16 @@ function putInInput(text) {
 
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
-function clearSession(loading = false) {
+// *going*: the project being opened (openFolder). The draft before is kept where it was written, and from here the
+// page is on the project: the welcome names it, and its draft is the one brought.
+function clearSession(loading = false, going = null) {
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
+  if (going) view.going = going;
   keep("freehand.lastSession", "");
   stopListening();
   clearTimeout(view.retryTimer);
-  Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
+  Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null, replayed: null,
     text: null, tool: null, group: null, waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
@@ -4086,6 +4210,9 @@ function clearSession(loading = false) {
   findAgain();
   setState(null);
   window.freehandSuggestions?.resume();
+  if (loading && view.cwd && view.overview?.trust === true) {
+    api("/api/warm-snapshot", { cwd: view.cwd }).catch(() => {});
+  }
   if (view.overview) drawSessions();
   // drawn again under a menu opened meanwhile (a project that has loaded): the menu keeps the focus, and stays open
   if (!document.querySelector(".pop")) $("input").focus();
@@ -4275,7 +4402,8 @@ async function createSession() {
 async function ensureSession(onOpen) {
   if (view.session) return true;
   const load = sessionLoad;
-  if (view.opening) await view.opening.catch(() => {});   // the project just chosen, not the one before it
+  // the project just chosen, not the one before it; if it does not open the message is given back, not sent there
+  if (view.opening && !(await view.opening.then(() => true, () => false))) return false;
   if (load !== sessionLoad) return false;                 // navigation while waiting must not redirect this send
   const id = await createSession();
   if (!id || load !== sessionLoad) return false;   // Navigation must not carry a different conversation's draft.
@@ -4781,6 +4909,16 @@ function waitingNode(entry) {
   return node;
 }
 
+// A message on its way to a conversation that is not made yet, shown with the messages that wait. It is not in a
+// queue of the service's, so there is nothing to take back.
+function startingNode(text, files, images) {
+  const node = el("div", "note queued starting");
+  const preview = text.split("\n")[0] || [...files, ...images].map((file) => file.name).join(", ") || "Attached files";
+  node.append(el("span", "queue-preview", preview), el("span", "shimmer", "Starting the conversation…"));
+  node.setAttribute("role", "status");
+  return node;
+}
+
 function syncWaiting(state) {
   if (state && !Array.isArray(state.queued_messages) && !Array.isArray(state.queued)) return;
   const entries = state?.queued_messages || (state?.queued || []).map((text) => ({ text }));
@@ -4846,6 +4984,7 @@ async function send(mode = "steer") {
   }
   view.sending = true;
   view.sentAt = Date.now();
+  window.freehandSuggestions?.cancel();  // Clearing the sent draft must not revive the previous turn's hint.
   const images = view.images, files = view.files;
   let key = draftKey();
   const giveBack = () => {
@@ -4856,7 +4995,9 @@ async function send(mode = "steer") {
       drawThumbs();
       return;
     }
-    // Navigation must not put a failed message into another conversation's composer.
+    // Navigation must not put a failed message into another conversation's composer. It is kept as the draft of
+    // where it was written, and the page says so: a new conversation's draft shows nowhere else, and the message
+    // looked lost.
     if (text) {
       drafts[key] = text + (drafts[key] ? "\n\n" + drafts[key] : "");
       draftsTouched.add(key);
@@ -4865,14 +5006,29 @@ async function send(mode = "steer") {
     if (files.length) (draftFiles[key] ||= []).unshift(...files);
     saveDrafts();
     if (view.overview) drawSessions();
+    const back = key.startsWith("new:") ? () => openFolder(key.slice(4) || null) : () => guard(openSession)(key);
+    toast("Message not sent. It is kept as a draft where you wrote it.", ["Go back", back]);
   };
+  // The first message of a new conversation waits for its project to load and for the conversation to be made. The
+  // input is empty by then and the page is still the welcome, so on a slow service nothing showed it was on its way.
+  const starting = view.session ? null : startingNode(text, files, images);
+  const started = () => {
+    if (!starting) return;
+    const i = view.waiting.indexOf(starting);
+    if (i !== -1) view.waiting.splice(i, 1);
+    starting.remove();
+    syncOutbox();
+  };
+  if (starting) { view.waiting.push(starting); syncOutbox(); }
   input.value = "";
   view.images = [];
   view.files = [];
   drawThumbs();
   grow();
   try {
-    if (!(await ensureSession((id) => { key = id; }))) { giveBack(); return; }
+    const made = await ensureSession((id) => { key = id; });
+    started();
+    if (!made) { giveBack(); return; }
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
@@ -4901,6 +5057,7 @@ async function send(mode = "steer") {
     notice(err.message);
     if (/freehand login/.test(err.message)) connect("chatgpt");
   } finally {
+    started();
     view.sending = false;
   }
 }
@@ -4912,10 +5069,17 @@ const runShell = async (text) => {
     notice("Write a command after ! to run it in your shell (!! keeps its output from the model).");
     return;
   }
+  // Guard session creation like a first message, not the lifetime of the shell process.
+  view.sending = true;
   try {
     if (!(await ensureSession())) return;
     input.value = "";
     grow();
+  } catch (err) {
+    notice(err.message);
+    return;
+  } finally { view.sending = false; }
+  try {
     log.querySelector(".welcome")?.remove();
     await api(at("shell"), { command, share });
   } catch (err) {
@@ -4983,7 +5147,7 @@ function fadeEdges(node) {
 
 let fileQuery = 0, fileSuggestPending = false;
 function showPopup(items, pick) {
-  if (items.length) window.freehandSuggestions?.cancel();
+  if (items.length) window.freehandSuggestions?.editing();
   const popup = $("popup");
   view.popupItems = items;
   view.popupPick = pick;
@@ -5133,7 +5297,7 @@ function syncModels() {
   view.modelEfforts = {};
   const pop = document.querySelector(".pop.models");
   // The picker's own activation changes the scope while it stays open. External changes still dismiss it.
-  if (pop && pop.dataset.activating !== pickerConnection()) closeMenus();
+  if (pop && (view.session || pop.dataset.activating !== pickerConnection())) closeMenus();
   return true;
 }
 
@@ -5164,7 +5328,10 @@ function prefetchModels() {
 const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
 
 const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
-const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
+// A model of another connection chosen while the model works belongs to that connection until the turn ends.
+const modelConnection = () => view.state?.pending?.connection || pickerConnection();
+const severalConnections = () => Object.keys(view.overview?.connection_names || {}).length > 1;
+const pickerName = (id = pickerConnection()) => view.overview?.connection_names?.[id]
   || (view.state || view.overview)?.service || "";
 // Fall back to the original shared favorites until a connection first writes its own list.
 const favoriteLists = () => {
@@ -5197,14 +5364,6 @@ async function chooseModel(picked) {
 // one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
 async function chooseConnectionModel(source, model) {
   const connection = source.profile;
-  if (view.session) {
-    const id = view.session;
-    const { state } = await api(at("config"), { key: "connection", value: { id: source.id, model } });
-    if (id !== view.session) return;
-    setState(state);
-    toast(`${connection.name} · ${model} · this conversation only`);
-    return;
-  }
   const hasDefault = Boolean(connection.config.model || connection.default_model);
   await api("/api/workbench/connection", { operation: "activate", id: connection.id,
     ...(hasDefault ? {} : { model }) });
@@ -5219,6 +5378,14 @@ async function chooseConnectionModel(source, model) {
   if (fitted !== before) chooseNext("reasoning_effort", fitted);
   toast(hasDefault ? `New conversations will use ${connection.name} with ${model}`
     : `Saved ${model} as ${connection.name}'s default; new conversations will use ${connection.name}`);
+}
+
+// In a conversation, another connection's model moves that conversation there: the server converts the transcript
+// when the API format differs. New conversations keep their default connection.
+async function moveConversation(source, model) {
+  setState((await api(at("config"), { key: "model", value: model, connection: source.id })).state);
+  toast(view.state.pending?.connection ? `${model} on ${source.name}, from the next turn`
+    : `This conversation now uses ${model} on ${source.name}`);
 }
 
 async function setEffort(effort) {
@@ -5259,9 +5426,7 @@ function pickModelAndEffort() {
   pop.setAttribute("aria-label", "Model and reasoning effort");
   const search = el("input");
   search.type = "search";
-  // A typed model ID in a live conversation must not silently select another service with a matching name.
-  const crossSearch = !view.session;
-  search.placeholder = crossSearch ? "Search models, connections or sources" : "Search models or type a model ID";
+  search.placeholder = "Search models, connections or sources";
   search.setAttribute("aria-label", search.placeholder);
   search.autocomplete = "off";
   // Enter can switch connections, so announce the highlighted option as the user navigates.
@@ -5285,8 +5450,9 @@ function pickModelAndEffort() {
   const efforts = el("div", "efforts");
   pop.append(switcher, menu, search, list, efforts);
 
-  // Browsing is local to this panel. A pick in an existing conversation never activates a new default.
+  // Browsing another connection is local to this panel. Only a model pick changes the default.
   const initial = { id: pickerConnection(), name: pickerName(), models: view.models, error: view.modelsError };
+  const opened = view.session;
   const sources = [initial];
   let browsing = initial, searchFrom = initial, shown = [], at = -1, lastQuery = null;
   let navigating = false, saving = false;
@@ -5328,18 +5494,22 @@ function pickModelAndEffort() {
   const pick = (row, close = false) => apply(async () => {
     const { source, name } = row;
     if (source.id === pickerConnection()) await chooseModel(name);
-    else {
+    else if (view.session) {
+      await moveConversation(source, name);
+      closeMenus();                                 // the conversation's own list is another one now
+      input.focus();
+      return;
+    } else {
       pop.dataset.activating = source.id;
       await chooseConnectionModel(source, name);
       if (source.id !== pickerConnection()) return;
-      if (!initial.profile && sources[0] === initial) sources.shift();
       source.name = pickerName();
       if (view.modelsLoading) view.modelsLoading.then(() => {
         if (pop.isConnected && source.id === pickerConnection()) updateActive(source);
       });
     }
     browsing = source;
-    if (crossSearch && !close && query()) sources.forEach(discover);
+    if (!close && query()) sources.forEach(discover);
   }, close);
   const toggleFavorite = ({ source, name }) => {
     const stars = new Set(modelFavorites(source.id));
@@ -5351,7 +5521,7 @@ function pickModelAndEffort() {
   };
   const addRow = (source, name, starred) => {
     const listed = starred !== undefined;
-    const current = source.id === pickerConnection() && name === modelNow();
+    const current = source.id === modelConnection() && name === modelNow();
     const button = el("button", current ? "current" : "");
     const index = shown.length, row = { source, name, button };
     shown.push(row);
@@ -5365,9 +5535,9 @@ function pickModelAndEffort() {
     button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
     if (current) button.append(icon("check"));
     // The switcher already names the connection. Keep distinguishing gateway prefixes even when not searching.
-    const label = switcher.hidden || (crossSearch && query()) ? source.name : "";
+    const label = !switcher.hidden && query() ? source.name : "";
     const origin = listed ? modelOrigin(name, label, hasMultipleSources(source.models))
-      : (switcher.hidden ? "" : label);
+      : label;
     if (origin) {
       const tag = el("span", "source raw", origin);
       tag.title = origin;
@@ -5397,7 +5567,7 @@ function pickModelAndEffort() {
     lastQuery = q;
     shown = [];
     list.replaceChildren();
-    const global = crossSearch && q && sources.length > 1;
+    const global = q && sources.length > 1;
     const title = global ? el("span", "picker-label", "All connections")
       : el("span", "picker-label raw", browsing.name);
     switcher.replaceChildren(icon("globe"), title, icon("down"));
@@ -5446,6 +5616,10 @@ function pickModelAndEffort() {
       row.append(button);
     }
     efforts.replaceChildren(el("span", "sub", "Reasoning effort"), row);
+    if (offered.includes("persistent")) {
+      row.classList.add("with-persistent");
+      efforts.append(el("span", "sub", "Persistent can run for up to 24 hours and may cost more."));
+    }
   };
   // Do not replace a pointed-at search result mid-click when a slower connection answers.
   let deferred = false;
@@ -5472,7 +5646,7 @@ function pickModelAndEffort() {
     if (pop.isConnected && (query() || source === browsing)) onDiscovery();
   };
   const refresh = () => {
-    if (crossSearch && query()) sources.forEach(discover); else discover(browsing);
+    if (query()) sources.forEach(discover); else discover(browsing);
     render();
   };
   search.addEventListener("input", refresh);
@@ -5508,7 +5682,8 @@ function pickModelAndEffort() {
       button.append(el("span", "picker-label raw", source.name));
       if (source.id === pickerConnection()) {
         button.append(el("span", "picker-note", view.session ? "Current" : "Default"));
-      } else if (source.setup) button.append(el("span", "picker-note", "Sign in"));
+      }
+      else if (source.setup) button.append(el("span", "picker-note", "Sign in"));
       if (source === browsing) button.append(icon("check"));
       button.addEventListener("click", source.setup ? manage : () => {
         hideMenu();
@@ -5553,30 +5728,26 @@ function pickModelAndEffort() {
   prefetchModels().then(() => {
     if (pop.isConnected && initial.id === pickerConnection()) updateActive(initial);
   });
-  if (!view.session || !atWork(view.state)) {
-    api("/api/workbench/connections").then(({ items, active }) => {
-      if (!pop.isConnected || (!view.session && active !== initial.id)) return;
-      for (const profile of items) {
-        if (profile.id === initial.id) {
-          initial.profile = profile;
-          initial.name = profile.name;
-        } else {
-          // Compatible endpoints may list and run models without credentials.
-          const setup = !profile.credential?.ready && profile.config.provider !== "openai-chat";
-          sources.push({ id: profile.id, name: profile.name, profile, setup });
-        }
+  api("/api/workbench/connections").then(({ items, active }) => {
+    // A new conversation starts on the default connection; a running one offers the others next to its own.
+    if (!pop.isConnected || view.session !== opened) return;
+    if (!opened && active !== initial.id) return;
+    for (const profile of items) {
+      if (profile.id === initial.id) {
+        initial.profile = profile;
+        initial.name = profile.name;
+      } else {
+        // Compatible endpoints may list and run models without credentials.
+        const setup = !profile.credential?.ready && profile.config.provider !== "openai-chat";
+        sources.push({ id: profile.id, name: profile.name, profile, setup });
       }
-      if (sources.length < 2) return;
-      switcher.hidden = false;
-      if (view.session) {
-        pop.insertBefore(el("span", "sub", "Switching sends this conversation’s history to the new connection "
-          + "with your next message."), search);
-      }
-      refresh();
-    }, (err) => {
-      if (pop.isConnected) { pop.insertBefore(el("p", "empty", err.message), efforts); place(); }
-    });
-  }
+    }
+    if (sources.length < 2) return;
+    switcher.hidden = false;
+    refresh();
+  }, (err) => {
+    if (pop.isConnected) { pop.insertBefore(el("p", "empty", err.message), efforts); place(); }
+  });
 }
 
 function pickEffort(anchor) {
@@ -6532,12 +6703,15 @@ async function openSettings(tab = null, adding = null) {
         pane.append(form);
       },
       skills() {
-        // the person's own skills are listed (and edited) above, by the workbench; a project's come from its folder
+        // Older servers only distinguish managed skills from project skills by path.
         const mine = pathKey(joinPath(data.home, "skills/"));
-        const project = data.skills.filter((skill) => !pathKey(skill.path).startsWith(mine));
-        if (project.length) {
-          pane.append(el("h3", "", "From this project"));
-          for (const skill of project) pane.append(card(skill.name, skill.description || short(skill.path)));
+        const source = (skill) => skill.source || (pathKey(skill.path).startsWith(mine) ? "freehand" : "project");
+        const groups = [["shared", "Shared personal skills (read-only)"], ["project", "From this project"]];
+        for (const [group, title] of groups) {
+          const skills = data.skills.filter((skill) => source(skill) === group);
+          if (!skills.length) continue;
+          pane.append(el("h3", "", title));
+          for (const skill of skills) pane.append(card(skill.name, skill.description || short(skill.path)));
         }
         pane.append(el("h3", "", "Instructions for every conversation"));
         const where = data.instructions || joinPath(data.home, "AGENTS.md");
@@ -6670,9 +6844,10 @@ input.addEventListener("input", (event) => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();
   backlog.at = -1;
+  if (!input.value) hidePopup();  // Clear autocomplete before grow() checks whether the hint can return.
   grow();
   if (event.inputType === "insertLineBreak") revealLastLine();
-  suggest();
+  if (input.value) suggest();
 });
 input.addEventListener("keydown", (event) => {
   if (composing(event)) return;
@@ -6969,23 +7144,58 @@ $("title").addEventListener("click", () => {
   title.addEventListener("blur", () => finish(true), { once: true });
 });
 
-// A project chosen takes a moment to load (its sessions, its state). A message sent meanwhile waits for it and goes
-// there (ensureSession), and the conversation it opens is left open; what is typed meanwhile stays in the input.
-// Before, the message went to the project before, and the page went back to the new one's start, empty.
+// A project chosen takes a moment to load (its sessions, its state), and seconds when the service is busy. The page is
+// on it from the click (place): the welcome names it and the input holds its draft, so what is typed meanwhile is its
+// draft too. Nothing is written into the input when the answer comes: that used to put back what had been typed, in
+// the middle of a word being composed with an input method, which then entered it a second time.
+// A message sent meanwhile waits for the project and goes there (ensureSession), and the conversation it opens is
+// left open.
 let folderLoad = 0;
 const openFolder = guard(async (folder) => {
   const load = ++folderLoad;
-  clearSession();
-  const shown = input.value;
+  clearSession(false, { cwd: folder });
+  const key = draftKey(), brought = input.value;
   const loading = view.opening = loadOverview(folder);
-  try { await loading; } finally { if (view.opening === loading) view.opening = null; }
-  if (load !== folderLoad) return;                    // another project was chosen since
-  if (desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next time
-  if (view.session || view.sending) return;           // a message sent meanwhile: its conversation is the page
-  const typed = input.value !== shown ? input.value : null;
-  clearSession(true);                                 // again: the welcome names the folder, its draft back
-  if (typed !== null) setInput(typed);
+  let failed = null;
+  try { await loading; } catch (error) { failed = error; }
+  if (view.opening === loading) view.opening = null;
+  if (load !== folderLoad) {                          // another project was chosen since
+    if (failed) throw failed;
+    return;
+  }
+  view.going = null;
+  if (!failed && desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next
+  // a message sent meanwhile is the page, unless the project did not open: the page is back where it was
+  if (!view.session && (failed || !view.sending)) arrive(key, brought, !failed);
+  if (failed) throw failed;
 });
+
+// The project chosen has answered, and the page is still its welcome. Nearly always it is the place the page already
+// shows: the welcome is drawn again with what the service says of it, and the input is not touched.
+// It is another place when the project did not open (the page is back where it was) or when the service spells its
+// path otherwise (a link). An input left as it was takes the draft of that place. One typed in stays as it is, for
+// it is what is being written, and the draft that was brought is its project's as before.
+function arrive(key, brought, opened) {
+  const here = draftKey();
+  if (here !== key && (view.sending || input.value === brought)) bringDraft();
+  else if (here !== key) {
+    if (brought) drafts[key] = brought; else delete drafts[key];
+    draftsTouched.add(key);
+    if (!opened && hasDraft(here)) {
+      // The one time the input is written: a draft was here already, and comes back after what was typed. A word
+      // being composed is ended first, or the input method enters it again.
+      if (document.activeElement === input) { input.blur(); input.focus(); }
+      const typed = input.value;
+      bringDraft();
+      putInInput(typed);
+    }
+    keepDraft();
+  }
+  log.replaceChildren(welcome(true));
+  toBottom();
+  setState(null);
+  if (view.cwd && view.overview?.trust === true) api("/api/warm-snapshot", { cwd: view.cwd }).catch(() => {});
+}
 const newConversation = () => {
   $("app").classList.remove("nav");
   drawSideButtons();
@@ -7085,9 +7295,11 @@ document.addEventListener("keydown", (event) => {
 // ---- find in the conversation -------------------------------------------------------------------------------------
 // The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
 // highlight API, so the page itself is not changed, and a match in folded work opens its fold.
-const finder = { ranges: [], at: -1 };
+const finder = { ranges: [], at: -1, includeWork: false };
 // Search through inline Markdown, but never join separate paragraphs, lines or messages.
-function findTextRanges(query) {
+function findTextRanges(query, scope) {
+  // Probe work only after a conversation miss, and stop at its first hit, even in a long command output.
+  const probe = scope === "work";
   const inline = new Set(["STRONG", "EM", "DEL", "CODE", "A", "SPAN"]);
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
   const nodes = [], ranges = [];
@@ -7104,17 +7316,19 @@ function findTextRanges(query) {
       while (offset + nodes[at].length < end) offset += nodes[at++].length;
       range.setEnd(nodes[at], end - offset);
       ranges.push(range);
+      if (probe) break;
     }
     nodes.length = 0;
     text = "";
   }
   function visit(parent) {
     for (const node of parent.childNodes) {
+      if (probe && ranges.length) return;
       if (node.nodeType === Node.TEXT_NODE) {
         nodes.push(node);
         text += node.data;
-      } else if (node.classList?.contains("web-icon")) {
-        continue;  // A decorative icon before the first letter of a link is not a word boundary.
+      } else if (node.matches?.(".web-icon, .foot, .acts, .tag, .changed, .code-bar")) {
+        continue;  // Exclude decorations and controls, not the code or the link text.
       } else if (inline.has(node.tagName)) {
         visit(node);
       } else {
@@ -7124,12 +7338,20 @@ function findTextRanges(query) {
       }
     }
   }
-  visit(log);
-  flush();
+  // Only completed replies and user messages belong to the conversation, regardless of open disclosures.
+  const messages = ".you, .say.final", work = ".turn, .say:not(.final), .work, .ctx, .note.viewed, .note.logline";
+  const selector = probe ? work : scope === "conversation" ? messages : `${messages}, ${work}`;
+  for (const node of log.children) {
+    if (!node.matches(selector)) continue;
+    visit(node);
+    flush();
+    if (probe && ranges.length) break;
+  }
   return ranges;
 }
-async function findMatches() {
+async function findMatches(reveal = true) {
   const q = $("findtext").value;
+  $("findwork").hidden = true;
   finder.ranges = [];
   if (q && log.querySelector(".earlier")) {
     // The next conversation may have already finished searching for the very same query.
@@ -7142,11 +7364,14 @@ async function findMatches() {
     }
     if (finder.ranges !== pending || !wanted()) return;
   }
-  if (q) finder.ranges = findTextRanges(q);
+  if (q) {
+    finder.ranges = findTextRanges(q, finder.includeWork ? "all" : "conversation");
+    if (!finder.includeWork && !finder.ranges.length) $("findwork").hidden = !findTextRanges(q, "work").length;
+  }
   finder.at = finder.ranges.length ? Math.min(Math.max(finder.at, 0), finder.ranges.length - 1) : -1;
-  showMatch();
+  showMatch(reveal);
 }
-function showMatch() {
+function showMatch(reveal = true) {
   const marks = window.CSS && CSS.highlights;
   const here = finder.ranges[finder.at];
   if (marks) {
@@ -7154,8 +7379,8 @@ function showMatch() {
     if (here) marks.set("find-here", new Highlight(here)); else marks.delete("find-here");
   }
   $("findcount").textContent = !$("findtext").value ? "" : here ? `${finder.at + 1} of ${finder.ranges.length}`
-    : "none";
-  if (!here) return;
+    : "No matches";
+  if (!here || !reveal) return;
   for (let n = here.startContainer.parentElement; n && n !== log; n = n.parentElement) {
     if (n.tagName === "DETAILS" && !n.open) n.open = true;
   }
@@ -7195,6 +7420,7 @@ function openFind() {
 }
 function closeFind() {
   $("findbar").hidden = true;
+  setFindScope(false);
   finder.ranges = [];
   if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
   input.focus();
@@ -7204,6 +7430,29 @@ $("findtext").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
   if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeFind(); }
 });
+function setFindScope(includeWork) {
+  finder.includeWork = includeWork;
+  const button = $("findscope");
+  button.classList.toggle("on", includeWork);
+  button.title = includeWork ? "Search scope: Include agent work" : "Search scope: Conversation";
+  button.setAttribute("aria-label", button.title);
+  if (!$("findbar").hidden) {
+    $("findtext").focus();
+    findAgain();
+  }
+}
+$("findscope").append(icon("filter"));
+$("findscope").addEventListener("click", () => {
+  const pop = popMenu($("findscope"), [
+    ["Conversation", () => setFindScope(false)],
+    ["Include agent work", () => setFindScope(true)],
+  ], "find-scopes");
+  pop?.querySelectorAll("button").forEach((button, i) => {
+    button.setAttribute("role", "menuitemradio");
+    button.setAttribute("aria-checked", String(i === Number(finder.includeWork)));
+  });
+});
+$("findwork").addEventListener("click", () => setFindScope(true));
 $("findprev").append(icon("up"));
 $("findnext").append(icon("down"));
 $("findclose").append(icon("close"));
@@ -7285,6 +7534,6 @@ window.addEventListener("hashchange", () => {
     if (!working && Date.now() - last < 20000) return;
     last = Date.now();
     // Poll the overview, not every page the user has already scrolled through.
-    loadOverview(undefined, undefined, false).catch(() => {});
+    pollOverview();
   }, 3000);
 })();

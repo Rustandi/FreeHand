@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -16,7 +17,7 @@ import pytest
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from repl_driver import wait_until
-from freehand import control, server, session
+from freehand import control, export, server, session
 
 
 def node(script):
@@ -85,6 +86,31 @@ def project(tmp_path):
     c = Client(tmp_path / "project")
     yield c
     c.close()
+
+
+def test_the_overview_asks_git_once_where_a_folder_is(tmp_path, client, monkeypatch):
+    """Trust, the project's key and whether there is a repository all follow from one answer. Each question is a
+    git process, which an old Windows machine takes a third of a second to start, on every sidebar refresh (#1083)."""
+    repo, plain = tmp_path / "repo", tmp_path / "plain"
+    inner = repo / "pkg"
+    inner.mkdir(parents=True)
+    plain.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    session.set_trust(inner, True)                 # recorded for the repository, not the folder inside it
+    session.set_trust(plain, False)
+    expected = {folder: (session.project_key(folder), session.trust(folder)) for folder in (inner, plain)}
+    assert expected[inner] == (str(repo.resolve()), True) and expected[plain] == (str(plain.resolve()), False)
+    asked, real = [], session.git_root
+    monkeypatch.setattr(session, "git_root", lambda cwd: asked.append(cwd) or real(cwd))
+    for folder, git in ((inner, True), (plain, False)):
+        del asked[:]
+        status, state = client.request("/api/state?cwd=" + urllib.parse.quote(str(folder)))
+        assert status == 200 and len(asked) == 1, asked
+        assert (state["project"], state["trust"], state["git"]) == (*expected[folder], git)
+    del asked[:]
+    status, state = client.request("/api/state?no_project=1")
+    assert status == 200 and asked == []
+    assert (state["project"], state["trust"], state["git"]) == (None, None, False)
 
 
 def test_a_session_started_in_the_web_interface_is_told_how_to_show_images(tmp_path, client):
@@ -192,6 +218,18 @@ def test_empty_chat_replies_keep_working_or_report_a_persistent_error(project, m
         assert len(srv.requests) == 3 and "no final answer" in end["summary"]
         saved = next(e for e in data["history"] if e["type"] == "turn_end")
         assert saved["status"] == "error" and saved["summary"] == end["summary"]
+
+
+def test_newly_trusted_folder_can_warm_without_a_conversation(project):
+    from freehand import snapshots
+    work = project.hub.cwd
+    (work / "draft").write_text("before sending")
+    store = snapshots.store_for(work)
+    assert project.request("/api/trust", {"trusted": False}) == (200, {"ok": True})
+    assert not store.exists()
+    assert project.request("/api/trust", {"trusted": True}) == (200, {"ok": True})
+    wait_until(lambda: (store / "warm-index").is_file(), what="trust to start the first scan")
+    assert not project.hub.controllers
 
 
 def test_a_new_folder_is_asked_about_and_no_credentials_is_said_before_a_turn(tmp_path, client):
@@ -494,6 +532,22 @@ def test_what_a_turn_changed_is_shown_undone_and_rewound(project):
         srv.close()
 
 
+def test_rewind_restores_pictures_only_for_the_selected_message(client):
+    session.set_trust(client.hub.cwd, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    c = client.hub.controller(sid)
+    for text in ("Missing", "Selected", "Later"):
+        c.agent.items.append(c.agent.provider.user([{"type": "input_text", "text": text}]))
+        export.store_image(c.dir, b"\x89PNG\r\n\x1a\n" + text.encode())
+        c.agent.journal("user", text=text, images=1, ts=1)
+    c.agent.save_transcript()
+    (c.dir / "images" / "0001.png").unlink()
+
+    status, back = client.request(f"/api/sessions/{sid}/rewind", {"n": 1, "what": "conversation"})
+    assert status == 200 and back["text"] == "Selected" and back["pictures"] == ["0002.png"]
+    assert [(e["text"], e["pictures"]) for e in back["history"] if e["type"] == "user"] == [("Missing", [])]
+
+
 def test_a_message_carries_images_and_thinking_comes_back_with_the_history(project, monkeypatch):
     png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5E"
                            "rkJggg==")
@@ -640,6 +694,15 @@ def test_additional_directories_are_scoped_to_the_project_and_used_for_file_ment
     assert project.request(endpoint, {"session": d.name, "path": str(reference), "remove": True}) == (
         200, {"directories": []})
     assert project.request("/api/files?q=notes")[1]["files"] == ["notes.md"]
+
+
+def test_a_file_reached_through_two_folders_is_offered_once(project):
+    cwd = project.hub.cwd
+    (cwd / "docs").mkdir()
+    (cwd / "docs" / "guide.md").write_text("")
+    (cwd / "guide.txt").write_text("")
+    assert project.request("/api/additional-directories", {"path": "docs"})[0] == 200
+    assert project.request("/api/files?q=guide")[1]["files"] == ["guide.txt", "docs/guide.md"]
 
 
 def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(project):
@@ -824,6 +887,36 @@ def test_a_reply_branches_into_a_new_chat_that_holds_the_conversation_up_to_it(p
         assert shown == ["One.", "Two.", "Three."]
     finally:
         srv.close()
+
+
+def test_a_branch_does_not_inherit_a_journal_line_caught_mid_write(project):
+    srv = FakeResponses([[say("One.")], [say("Another answer.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        project.events(sid, seen)
+        project.request(at + "/message", {"text": "first"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn")
+        journal = session.sessions_dir() / sid / "log" / "journal.jsonl"
+        with open(journal, "ab") as f:
+            f.write(b'{"ts": 1, "kind": "assistant", "text": "half a record')      # another process mid-write
+        before = journal.read_bytes()
+
+        status, made = project.request(at + "/branch", {"n": 0})
+        assert status == 200 and journal.read_bytes() == before
+        bid = made["id"]
+        project.request(f"/api/sessions/{bid}/message", {"text": "another way"})
+        wait_until(lambda: not project.request(f"/api/sessions/{bid}")[1]["state"]["busy"], what="the branch turn")
+        opened = project.request(f"/api/sessions/{bid}")[1]
+    finally:
+        srv.close()
+    assert [(e["type"], e.get("text")) for e in opened["history"] if e["type"] in ("user", "assistant")] == [
+        ("user", "first"), ("assistant", "One."), ("user", "another way"), ("assistant", "Another answer.")]
+    lines = (session.sessions_dir() / bid / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in lines]                  # no glued or half-written line
+    assert not any("half a record" in line for line in lines)
 
 
 def test_a_session_is_named_after_its_first_exchange_unless_the_person_named_it(project, monkeypatch):
@@ -1095,6 +1188,38 @@ def test_cli_cannot_delete_a_web_session_with_a_pending_checkpoint(project, monk
     assert not c.dir.exists() and not trace.exists()
 
 
+def test_web_delete_waits_for_its_own_checkpoint_lock_to_be_released(project, monkeypatch):
+    from contextlib import contextmanager
+
+    srv = FakeResponses([[say("Hello.")]])
+    session.save_setting("api_base", srv.url)
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    checkpointing = session.checkpointing
+    finishing, release = threading.Event(), threading.Event()
+
+    @contextmanager
+    def slow_unlock(folder):
+        with checkpointing(folder):
+            yield
+            finishing.set()
+            release.wait(10)
+
+    monkeypatch.setattr(session, "checkpointing", slow_unlock)
+    try:
+        c.send("hello")
+        assert finishing.wait(5)
+        c.worker.join(5)
+        assert not c.busy
+        # Deletion waits on this event before taking the exclusive checkpoint lock.
+        assert not c._last_snap.is_set()
+    finally:
+        release.set()
+        srv.close()
+    assert project.request(f"/api/sessions/{c.dir.name}/delete", {}) == (200, {"ok": True})
+    assert not c.dir.exists() and c.closed
+
+
 def test_web_keeps_the_session_open_while_another_instance_finishes_a_checkpoint(project):
     session.set_trust(project.hub.cwd, True)
     c = project.hub.create(project.hub.cwd)
@@ -1322,6 +1447,23 @@ def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path):
     assert time.time() - t0 < 8 and done["output"].endswith("[stopped]") and "never" not in done["output"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows stops the whole job without SIGTERM")
+def test_interrupt_stops_a_child_holding_the_pipe_after_the_shell_exits(tmp_path):
+    hub = server.Hub(tmp_path)
+    c = hub.controller(session.create(tmp_path, interactive=True).name)
+    # The shell exits on TERM but its child keeps stdout open until the whole group is stopped.
+    command = "(trap '' TERM; echo ready > child-ready; sleep 7; echo never) & wait"
+    done = {}
+    worker = threading.Thread(target=lambda: done.update(c.shell(command, share=False)))
+    worker.start()
+    wait_until(lambda: (tmp_path / "child-ready").exists(), what="child ignoring TERM")
+    before = time.monotonic()
+    c.interrupt()
+    worker.join(4)
+    assert not worker.is_alive() and time.monotonic() - before < 5
+    assert done["output"].endswith("[stopped]") and "never" not in done["output"]
+
+
 def test_two_folders_of_one_name_are_told_apart_by_the_folder_above(tmp_path, client):
     a, b = tmp_path / "work" / "proj", tmp_path / "play" / "proj"
     a.mkdir(parents=True), b.mkdir(parents=True)
@@ -1503,6 +1645,54 @@ def test_queue_waits_for_the_turn_but_steer_reaches_its_next_step(project, monke
     finally:
         release.set()
         srv.close()
+
+
+def test_queued_turns_use_the_model_and_effort_chosen_mid_turn(project, monkeypatch):
+    srv = FakeResponses([[say("First.")], [say("Second.")], [say("Third.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("model", "gpt-6-astra")
+        session.save_setting("reasoning_effort", "medium")
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        original = c.agent.call_model
+
+        def call_model():
+            if not srv.requests:
+                c.configure("model", "gpt-6.3-astra")
+                c.configure("reasoning_effort", "high")
+                c.send("second", mode="queue")
+                c.send("third", mode="queue")
+            return original()
+
+        monkeypatch.setattr(c.agent, "call_model", call_model)
+        c.send("first")
+        c.worker.join(10)
+        assert [(r["model"], r["reasoning"]["effort"]) for r in srv.requests] == [
+            ("gpt-6-astra", "medium"), ("gpt-6.3-astra", "high"), ("gpt-6.3-astra", "high")]
+        assert [e["type"] for e in c.buffer if e["type"] in ("user", "idle")] == ["user", "user", "user", "idle"]
+        state = [e["state"] for e in c.buffer if e["type"] == "queue_changed"][-1]
+        assert state["busy"] and not state["pending"] and state["reasoning_effort"] == "high"
+    finally:
+        srv.close()
+
+
+def test_failed_model_switch_returns_followups_instead_of_sending_to_the_old_model(project, monkeypatch):
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    c.agent.cfg["gateway"] = {"api_base": "http://localhost"}
+
+    def reject_switch(*args, **kwargs):
+        raise ValueError("cannot switch providers")
+
+    monkeypatch.setattr(c.agent, "switch_api", reject_switch)
+    monkeypatch.setattr(c, "turn", lambda text, images: True)
+    c.busy = True
+    c.configure("model", "claude-opus-5-5")
+    c.send("follow-up", mode="queue")
+    c.work("start", [])
+    assert [e["texts"] for e in c.buffer if e["type"] == "returned"] == [["follow-up"]]
+    assert [e["problem"] for e in c.buffer if e["type"] == "idle"] == ["cannot switch providers"]
 
 
 def test_overview_advertises_supported_message_modes(client):

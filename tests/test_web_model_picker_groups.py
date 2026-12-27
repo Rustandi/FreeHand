@@ -94,15 +94,8 @@ def clean(page):
 def test_switcher_in_existing_and_new_conversations_and_other_lists_load_on_demand(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
-    sid = wb.create(client)
-    start(page, client, sid)
+    start(page, client, wb.create(client))
     open_picker(page)
-    choose_group(page, b, DEEPSEEK[1])
-    assert page.eval("view.session") == sid and page.eval("view.state.provider") == "openai-chat"
-    assert wb.get(client, "connections")[1]["active"] == a
-    choose_group(page, c, "shared")
-    assert client.hub.controller(sid).agent.cfg["api_base"] == C_BASE
-    assert wb.get(client, "connections")[1]["active"] == a
     assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == "model-list"
     new_page(page)
     page.eval("window.realFetch = fetch; window.requests = []; fetch = (url, opts) => {"
@@ -840,7 +833,7 @@ def test_favorites_show_their_connection_and_route_in_the_list_and_composer(clie
     page.eval("closeMenus()")
     page.eval(f"openSession({json.dumps(sid)})")
     assert mp.picker(page) == models[A_BASE]
-    page.wait_for(f"Boolean({SWITCH})")
+    page.wait_for(f"Boolean({SWITCH})")  # a conversation names its connection in the switcher too
     assert page.eval(f"{SWITCH}.textContent") == "OpenRouter"
     assert page.eval(sources) == [] and page.eval(chip) == "OpenRouter"
     clean(page)
@@ -881,4 +874,32 @@ def test_browsing_is_local_and_clicking_keeps_the_same_panel(client, chrome_page
     assert page.eval(f"document.elementFromPoint({x}, {y}) === $('input')")
     click_at(page, x, y)
     assert page.eval("!document.querySelector('.pop.models') && document.activeElement === $('input')")
+    clean(page)
+
+
+def test_a_conversation_moves_to_another_connections_model(client, chrome_page, monkeypatch):
+    page = chrome_page
+    a, b, c = services(client, monkeypatch)
+    sid = wb.create(client)
+    start(page, client, sid)
+    open_picker(page)
+    page.eval(f"{SWITCH}.click()")
+    assert page.eval(ITEMS) == ["A", "OpenAI", "B", "C"]
+    assert page.eval("document.querySelector('.picker-item[aria-checked=true]').textContent") == "ACurrent"
+    page.eval(f"{SWITCH}.click()")
+    browse(page, b)
+    page.wait_for(f"Boolean({option(b, DEEPSEEK[1])})")
+    page.eval(f"{option(b, DEEPSEEK[1])}.click()")
+    page.wait_for(f"pickerConnection() === {b!r} && modelNow() === {DEEPSEEK[1]!r} "
+                  "&& !document.querySelector('.pop.models')")
+    toasts = page.eval("[...document.querySelectorAll('.toast')].map((t) => t.textContent)")
+    assert f"This conversation now uses {DEEPSEEK[1]} on B" in toasts
+    cfg = client.hub.controller(sid).agent.cfg
+    assert cfg["connection_id"] == b and cfg["api_base"] == B_BASE and cfg["provider"] == "openai-chat"
+    assert wb.get(client, "connections")[1]["active"] == a      # new conversations keep their default
+    page.wait_for("!view.modelsLoading")
+    assert page.eval(CHIP) == DEEPSEEK[1]
+    assert mp.picker(page) == [*DEEPSEEK, "shared"]              # the conversation's own list is B's now
+    page.wait_for(f"Boolean({SWITCH})")
+    assert page.eval(f"{CURRENT}.title") == DEEPSEEK[1]
     clean(page)

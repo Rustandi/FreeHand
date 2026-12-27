@@ -12,7 +12,6 @@ import urllib.error
 
 from freehand import session
 from freehand.runtime import auth, osutil, providers
-from freehand.runtime.agent import Agent, DEFAULT_CONFIG
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -309,10 +308,10 @@ def mutate(request: dict) -> dict:
             if request.get("model") is not None:
                 # A pick from the grouped picker for a connection without a default model: only the model is
                 # set on the stored profile, never a config snapshot from the client (edits made elsewhere survive).
-                require(isinstance(request["model"], str) and 0 < len(request["model"].strip()) <= 200,
-                        "Choose a model (1–200 characters).")
+                models = clean_models([request["model"]])
+                require(bool(models), "Choose a model (1–1000 characters).")
                 config = deepcopy(config)
-                config["model"] = request["model"].strip()
+                config["model"] = models[0]
                 profiles[cid]["config"] = config
             require(config.get("model") or session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES),
                     "Choose a default model before using this connection for new conversations.")
@@ -337,44 +336,6 @@ def mutate(request: dict) -> dict:
     return {"id": cid, "ok": True, "check_required": check_required}
 
 
-def switch_session(agent: Agent, cid: str, model: str) -> None:
-    """Move only this session. Resolve the saved profile locally, never accept endpoint or auth fields from a pick."""
-    data = materialize(session.read_settings())
-    require(isinstance(cid, str) and cid in data["connections"], "Connection not found.")
-    names = clean_models([model])
-    require(bool(names), "Choose a model.")
-    activate(data, cid)  # in memory only: use exactly the defaults a new session on this connection would get
-    target = session.new_config(agent.h, interactive=True, settings=data, overrides={"model": names[0]})
-    problem = session.credentials_problem(target)
-    if problem:
-        raise ValueError(problem)
-    keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
-    with agent._session_lock():
-        agent.sync()
-        path = agent.h / "config.json"
-        previous = json.loads(osutil.read_text(path))
-        saved = {k: v for k, v in previous.items() if k not in keys}
-        saved.update({k: target[k] for k in keys if k in target})
-        # Keep the original items until the converted transcript and its metadata are both on disk.
-        # The converter builds new rows, so this does not need a second copy of a long conversation.
-        agent.load_transcript_if_edited(when="between turns")
-        items, cfg, meta = agent.items, agent.cfg.copy(), agent.meta.copy()
-        notes, edited, digest = agent.notes.copy(), agent.edited_pending, agent.transcript_sha
-        session._atomic_write_json(path, saved)
-        try:
-            agent.switch_api(**{k: target.get(k, DEFAULT_CONFIG.get(k)) for k in keys})
-        except Exception:
-            session._atomic_write_json(path, previous)
-            if agent.items is not items:
-                agent.items, agent.cfg, agent.meta = items, cfg, meta
-                agent.notes, agent.edited_pending = notes, edited
-                agent.provider = providers.get(cfg["provider"])
-                agent.load_prompt()
-                if agent.transcript_sha != digest:
-                    agent.save_transcript()
-            raise
-
-
 def picker_config(cid: str | None, cwd: Path) -> dict:
     """The config a new session would get were *cid* active: the models route answers what a saved connection's
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
@@ -397,6 +358,94 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
         cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
     cfg["connection_id"] = cid
     return cfg
+
+
+def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[dict, list[str]]:
+    """What moves a running session to saved connection *cid* with *model*: the settings a new session there would
+    get, and the connection settings to drop because that connection does not set them. The session keeps its
+    reasoning *effort* where the model takes it."""
+    cfg = picker_config(cid, cwd)
+    profile = materialize(session.read_settings())["connections"][cid]
+    names = clean_models([model])
+    require(bool(names), "Choose a model (1–1000 characters).")
+    # A compatible endpoint may run without a key; every other service fails its first call when not signed in.
+    require(cfg.get("provider") == providers.CHAT or credential(profile["config"])["ready"],
+            f"Sign in to {profile['name']} in Settings before using its models.", 409)
+    cfg["model"] = names[0]
+    if cfg.get("gateway"):
+        cfg.update(session.gateway_route(names[0], cfg["gateway"]))
+    cfg["model_defaults"] = {k: cfg.get(k) for k in ("reasoning_effort", "context_window", "max_output_tokens",
+                                                     "image_max_bytes", "request_extra", "service_tier")}
+    if effort and not cfg.get("model_options"):
+        cfg["reasoning_effort"] = effort
+    cfg.update(session.model_changes(cfg, names[0]))
+    # Persistent, say, is one service's mode: what the session had becomes the nearest level this model takes.
+    cfg["reasoning_effort"] = session.fit_effort(cfg.get("reasoning_effort"), session.model_efforts(cfg, names[0]))
+    keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+    return {k: cfg[k] for k in keys if cfg.get(k) is not None}, [k for k in keys if cfg.get(k) is None]
+
+
+def move_session(agent: Any, changes: dict, removed: list[str]) -> bool:
+    """Point a running session at another saved connection, between turns. Another API format converts the
+    transcript, as a gateway's /model switch does. The same format only changes where requests go: reasoning the new
+    service rejects is removed by the runtime's own recovery. Returns whether the transcript was converted."""
+    before, provider = agent.cfg.get("connection_id"), changes["provider"]
+    converted = provider != agent.provider.name
+    if converted:
+        agent.switch_api(changes["model"], provider,
+                         **{k: v for k, v in changes.items() if k not in ("model", "provider")})
+    else:
+        if hasattr(agent.provider, "close"):
+            agent.provider.close()                       # a connection kept open belongs to the old address
+        agent.provider = providers.get(provider)
+        agent.cfg.update(changes)
+        if agent.provider.name == providers.COPILOT:
+            agent.provider.apply_window(agent)
+        agent.request_ends = []                          # cache points of the old service
+        agent._last_wire, agent._keepalive_off = None, False
+    for key in removed:
+        agent.cfg.pop(key, None)
+    agent.meta["auth"] = None
+    agent.journal("connection_switch", model=changes["model"], before=before, after=changes["connection_id"])
+    return converted
+
+
+def write_session_route(path: Path, changes: dict, removed: list[str]) -> None:
+    cfg = json.loads(osutil.read_text(path))
+    cfg.update(changes)
+    for key in removed:
+        cfg.pop(key, None)
+    session._atomic_write_json(path, cfg)
+
+
+def persist_session_move(agent: Any, changes: dict, removed: list[str]) -> bool:
+    """Persist config, transcript conversion and connection revision under the session lock, rolling back on error."""
+    with agent._session_lock():
+        agent.sync()
+        agent.load_transcript_if_edited(when="between turns")
+        path = agent.h / "config.json"
+        previous = json.loads(osutil.read_text(path))
+        items, cfg, meta = agent.items, agent.cfg.copy(), agent.meta.copy()
+        notes, edited, edit_tail = agent.notes.copy(), agent.edited_pending, agent._edit_tail.copy()
+        provider, digest = agent.provider, agent.transcript_sha
+        write_session_route(path, changes, removed)
+        try:
+            converted = move_session(agent, changes, removed)
+            agent.meta["connection_revision"] = uuid.uuid4().hex
+            agent.save_meta()
+        except Exception:
+            session._atomic_write_json(path, previous)
+            agent.items, agent.cfg, agent.meta = items, cfg, meta
+            agent.notes, agent.edited_pending, agent._edit_tail = notes, edited, edit_tail
+            if agent.provider is not provider:
+                if hasattr(agent.provider, "close"):
+                    agent.provider.close()
+                agent.provider = providers.get(cfg["provider"])
+                agent.load_prompt()
+            if agent.transcript_sha != digest:
+                agent.save_transcript()
+            raise
+        return converted
 
 
 def models(request: dict, cwd: Path) -> dict:

@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from fakes import FakeResponses, say
-from freehand import connections, session, ui
+from freehand import connections, session
 from freehand.runtime import agy, auth, claude, providers
 from freehand.runtime.agent import Agent
+from repl_driver import Driver, wait_until
 from test_connections import add, post
 import test_workbench as wb
 
@@ -17,11 +17,13 @@ client = wb.client
 
 
 def switch(client, sid, cid, model):
-    return client.request(f"/api/sessions/{sid}/config", {"key": "connection", "value": {"id": cid, "model": model}})
+    return client.request(f"/api/sessions/{sid}/config",
+                          {"key": "model", "value": model, "connection": cid})
 
 
 def test_claude_subscription_handoff_sends_history_and_resumes_in_both_directions(client, monkeypatch):
     monkeypatch.setattr(claude, "problem", lambda cfg: None)
+    claude.remember(True)
     source = add(client, "Claude", {"provider": "claude-agent", "model": "opus"}, default=True)
     sid = wb.create(client)
     agent = client.hub.controller(sid).agent
@@ -40,7 +42,7 @@ def test_claude_subscription_handoff_sends_history_and_resumes_in_both_direction
         target = add(client, "GPT", {"provider": "openai-responses", "api_base": service.url + "/v1",
                                      "auth": "none", "model": "gpt-default", "context_window": 80000,
                                      "model_options": {"gpt-test": {"context_window": 60000,
-                                                                   "reasoning_effort": "low"}}})
+                                                                    "reasoning_effort": "low"}}})
         defaults = session.read_settings()
         status, data = switch(client, sid, target, "gpt-test")
         assert status == 200, data
@@ -67,6 +69,7 @@ def test_claude_subscription_handoff_sends_history_and_resumes_in_both_direction
 
 
 def test_switch_resets_gateway_and_auth_even_for_same_api_and_model(client, monkeypatch):
+    monkeypatch.setenv("GW_KEY", "gw-secret")
     session.write_settings({**session.read_settings(),
                             "gateway": {"api_base": "https://gw.example/v1", "api_key_env": "GW_KEY",
                                         "accounts": {"gpt": "team"}}, "model": "gpt", "request_extra": {"x": 1},
@@ -80,7 +83,7 @@ def test_switch_resets_gateway_and_auth_even_for_same_api_and_model(client, monk
     target = add(client, "ChatGPT", cfg)
     monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
     assert switch(client, sid, target, "gpt")[0] == 200
-    assert agent.items == [{"role": "user", "content": "test"}]
+    assert agent.items == [{"role": "user", "content": "test"}, {"type": "reasoning", "summary": []}]
     expected = session.read_settings()["connections"][target]["config"]["api_key_env"]
     assert agent.cfg["auth"] == "chatgpt" and agent.cfg["api_key_env"] == expected
     assert agent.cfg["bash_timeout_s"] == 77 and agent.cfg["api_base"] == providers.Responses.api_base
@@ -104,19 +107,24 @@ def test_invalid_or_busy_switch_leaves_session_untouched(client, monkeypatch):
         assert switch(client, sid, connection, model)[0] == 409
     controller.busy = True
     try:
-        assert switch(client, sid, cid, "next")[0] == 409 and not controller.pending
+        assert switch(client, sid, cid, "next")[0] == 200
+        assert controller.pending == {"model": "next", "connection": cid}
+        assert (path.read_bytes(), (agent.h / "transcript.json").read_bytes(), agent.provider) == original
+        controller.pending.clear()
     finally:
         controller.busy = False
     monkeypatch.setattr(providers, "convert", lambda *args: None)
     assert switch(client, sid, cid, "next")[0] == 409
     assert (path.read_bytes(), (agent.h / "transcript.json").read_bytes(), agent.provider) == original
 
+    changes, removed = connections.session_route(cid, "next", client.hub.cwd, agent.cfg.get("reasoning_effort"))
+
     def fail_write(*args):
         raise OSError("read-only")
 
     monkeypatch.setattr(session, "_atomic_write_json", fail_write)
     with pytest.raises(OSError, match="read-only"):
-        connections.switch_session(agent, cid, "next")
+        connections.persist_session_move(agent, changes, removed)
     assert agent.provider is original[2]
 
 
@@ -126,35 +134,39 @@ def test_metadata_write_failure_rolls_back_live_and_persisted_connection(client,
     agent.save_meta()
     original = agent.cfg.copy(), agent.items.copy(), agent.notes.copy()
     cid = add(client, "Other", {"provider": "openai-chat", "auth": "none", "model": "next"})
+    changes, removed = connections.session_route(cid, "next", client.hub.cwd, agent.cfg.get("reasoning_effort"))
 
     def fail():
         raise OSError("metadata unavailable")
 
     monkeypatch.setattr(agent, "save_meta", fail)
     with pytest.raises(OSError, match="metadata unavailable"):
-        connections.switch_session(agent, cid, "next")
+        connections.persist_session_move(agent, changes, removed)
     assert (agent.cfg, agent.items, agent.notes) == original
     reopened = Agent(agent.h)
     assert reopened.start() and reopened.provider.name == agent.provider.name == providers.RESPONSES
     assert reopened.items == agent.items and reopened.cfg == agent.cfg
 
 
-def test_terminal_model_picker_browses_another_saved_connection(client):
-    sid = wb.create(client)
-    agent = client.hub.controller(sid).agent
+def test_terminal_model_picker_browses_another_saved_connection(client, monkeypatch):
+    monkeypatch.setattr(claude, "problem", lambda cfg: None)
+    claude.remember(True)
+    source = add(client, "Claude", {"provider": "claude-agent", "model": "opus"}, default=True)
     cid = add(client, "Other", {"provider": "openai-chat", "auth": "none", "model": "other"})
-    for key, names in [("current", [agent.cfg["model"]]), (cid, ["other", "second"])]:
+    for key, names in [(source, ["opus"]), (cid, ["other", "second"])]:
         assert post(client, operation="models", id=key, models=names)[0] == 200
-    terminal = object.__new__(ui.Interactive)
-    terminal.agent, terminal.cwd = agent, client.hub.cwd
-    terminal.renderer = SimpleNamespace()
-    terminal.status_cmd = SimpleNamespace(trigger=lambda: None)
-    terminal.say = lambda *args: None
-    choices = iter(["Switch to Other…", "second"])
-    terminal.select = lambda title, rows, **kwargs: [name for name, _ in rows].index(next(choices))
-    terminal.command("/model")
-    assert agent.provider.name == providers.CHAT and agent.cfg["model"] == "second"
-    assert session.read_settings()["active_connection"] == "current"
+    d = session.create(client.hub.cwd, interactive=True)
+    drv = Driver(d, client.hub.cwd)
+    try:
+        drv.app.agent.add_user_context("keep this conversation")
+        drv.send("/model\r")
+        wait_until(lambda: drv.app.asking == "Model", what="model picker")
+        drv.send("second\r")
+        wait_until(lambda: drv.app.asking is None and drv.app.prompt.app.is_running, what="model choice")
+        assert drv.app.agent.provider.name == providers.CHAT and drv.app.agent.cfg["model"] == "second"
+        assert session.read_settings()["active_connection"] == source
+    finally:
+        drv.quit()
 
 
 @pytest.mark.parametrize("service", [providers.CLAUDE_AGENT, providers.ANTIGRAVITY])

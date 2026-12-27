@@ -58,10 +58,11 @@ Every setting is in [config.md](config.md).
 
 ### Continuing on another connection
 
-If Claude hits a usage limit, you can continue the same conversation on a saved OpenAI connection. Wait for the
-turn to end or stop it, run `/model` (Alt-P), choose **Switch to …** for the connection, then pick its model.
-In the browser or desktop app, use the connection menu at the top of the model picker. Send your next message
-as usual. You can switch back the same way. This does not change the default connection for new sessions.
+If Claude hits a usage limit, you can continue the same conversation on a saved OpenAI connection. Run `/model`
+(Alt-P) and use ←/→ or Tab (or type to search across connections) to pick a model on that connection. In the
+browser or desktop app, use the connection menu or search in the model picker; a pick made while the model works
+takes effect when the turn ends. Send your next message as usual. You can switch back the same way. This does not
+change the default connection for new sessions.
 
 The next request shares the existing transcript, including tool calls and results, with the selected service.
 Private reasoning is omitted. The working directory and session ID stay the same. The conversation must still
@@ -160,11 +161,15 @@ description: Cut a release: bump the version, tag, build, publish.
 1. ...
 ```
 
-Freehand looks in `~/.freehand/skills/`, and in a folder you trust also in `.agents/skills/` and
-`.freehand/skills/` of the repository and of the current directory. The model is told each skill's name,
-description and path, and reads the file itself when a task matches; nothing of a skill is in the context until
-then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
-it was. `/NAME` (a skill's name) asks the model to use that skill.
+The default profile looks in `~/.agents/skills/` (shared, read-only in Settings), then `~/.freehand/skills/`.
+If you set `FREEHAND_HOME` to a different directory, only `$FREEHAND_HOME/skills/` supplies personal skills.
+In a trusted folder Freehand also checks `.agents/skills/` and `.freehand/skills/` in the repository root and
+then the current directory. A later skill with the same name wins. Your home directory is not a project override.
+
+`freehand skills` (or `/skills`) lists available skills. `/NAME` asks the model to use one. Normally the model
+sees the name, description and path and reads the file when a task matches. Set `disable-model-invocation: true`
+in the header to keep a skill manual-only. If a header starts with `---` but does not close within 64 KiB,
+Freehand also keeps the skill manual-only.
 
 ### Your own commands
 
@@ -188,6 +193,26 @@ freehand mcp call files read_file '{"path": "todo.md"}'
 
 Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
 read from the environment at each call, so a token does not have to be in the file.
+
+A server that asks for OAuth (it answers `401` with a `WWW-Authenticate: Bearer resource_metadata=...` header) needs no
+header and no setup. Add it by its URL; the first call that gets the `401` opens your browser to sign in, and from then
+on Freehand keeps the sign-in going by itself:
+
+```bash
+freehand mcp add docs --url https://example.com/mcp
+freehand mcp tools docs           # first call: the browser opens (the link is printed too), then the tools are listed
+freehand mcp login docs           # the same sign-in on request, e.g. to switch accounts; `logout` forgets it
+```
+
+Freehand finds the server's authorization server (RFC 9728 and RFC 8414), registers a client there (RFC 7591), and
+signs in with the authorization code flow and PKCE through a loopback address. The tokens are kept in
+`~/.freehand/mcp-oauth.json` (readable by your account only) and the access token is sent as `Authorization: Bearer`.
+It is renewed from the refresh token before it expires, or once after a `401`, and calls that run at the same time
+share one renewal. If the server refuses the refresh token, the next call signs in again. The sign-in link is printed
+on standard error, so a command run by the model, or over SSH, shows it. `FREEHAND_MCP_AUTOLOGIN=0` turns the
+automatic sign-in off, leaving it to `freehand mcp login`. A server that does not allow registering a client takes
+`"oauth": {"client_id": "...", "client_secret": "${NAME}", "scope": "..."}` in its `mcp_servers` entry. An
+`Authorization` header of your own, as above, is used instead of a sign-in.
 
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the
@@ -264,8 +289,9 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   from model configuration.
 - **Finding things.** ⌘K opens a switcher for sessions (including their contents), projects and existing interface
   actions; the shortcut button beside Settings opens it too. In the desktop app ⌘F finds
-  words in the conversation, opening folded work where they are (⌘G for the next). ⇧⌘O starts a new session in a
-  browser, which keeps ⌘N for itself.
+  your messages and final replies (⌘G for the next match). Choose **Include agent work** in the search scope
+  menu to also find intermediate updates, commands and output. If only the work matches, **Search agent work →**
+  switches scopes without retyping. ⇧⌘O starts a new session in a browser, which keeps ⌘N for itself.
 - **Settings.** General (how the model's thinking shows, the editor files open in, a notification when a reply is
   ready while you are elsewhere), Appearance (light or dark, type, density, language), Shortcuts, Models (sign in
   with ChatGPT or save an API key), Context, MCP servers (add, check, remove), Skills, Usage, Workspaces, Trash,
@@ -324,6 +350,12 @@ With `--json`, stdout carries one JSON object per line instead:
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
 | `result` | `status`, `summary`, `session`, `model`, `usage` | last |
 
+An interrupted run ends with `status: interrupted` and exit code 130. For a startup failure after argument
+parsing, `result` has `status: error`, `summary` and `error_code` instead of model and usage fields. It includes
+`session` only if the stream started with a `session` event. Otherwise `result` is the only event. For example,
+`session_not_found` means no session matched, `session_not_unique` means several did, and `session_busy` means
+another process is using the session.
+
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.
 
@@ -368,10 +400,23 @@ is off when the working directory is your home directory.
 | `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT sign-in and saved API keys |
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
-| `~/.freehand/skills/` | your skills |
+| `~/.agents/skills/`, `~/.freehand/skills/` | your skills |
 | `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
+
+## Updates
+
+At the start of an interactive terminal session, at most once a day, Freehand asks PyPI in the background for the
+latest release. When there is a newer one, the next session opens with a line that says so:
+
+```
+Freehand 0.2.1 is available: freehand update
+```
+
+Nothing is installed until you run `freehand update`. `"update_check": false` in `~/.freehand/config.json`, or
+`FREEHAND_NO_UPDATE_CHECK=1`, turns the check and the line off. Headless runs (`freehand -p`) and source checkouts never
+check, and a repository cannot change the setting.
 
 ## Long commands and the prompt cache
 
