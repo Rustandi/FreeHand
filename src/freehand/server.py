@@ -66,6 +66,8 @@ TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
 IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
+# what a new session may be given for itself alone, and how long each may be (instructions: as an AGENTS.md)
+SESSION_OPTIONS = {"model": 200, "reasoning_effort": 20, "instructions": 40_000}
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
@@ -800,12 +802,35 @@ class Hub:
             found.append((str(name), path.read_bytes()))
         return found
 
-    def create(self, cwd: Path | None, worktree: Any = None) -> Controller:
+    def options(self, cwd: Path | None, data: dict[str, Any]) -> dict[str, str]:
+        """The SESSION_OPTIONS a request gives, checked before anything is made. One left out, or null, keeps the
+        default; one that cannot be followed is refused, never replaced by something near it."""
+        given = {}
+        for key, most in SESSION_OPTIONS.items():
+            value = data.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip() or len(value) > most:
+                raise ApiError(400, f"{key} must be a text of 1 to {most} characters.")
+            try:
+                value.encode("utf-8")                 # half of a surrogate pair is valid JSON, but not a file's text
+            except UnicodeEncodeError:
+                raise ApiError(400, f"{key} is not valid Unicode text.") from None
+            given[key] = value
+        problem = session.effort_problem(cwd or self.cwd, given)
+        if problem:
+            raise ApiError(400, problem[0], "invalid_effort", efforts=problem[1])
+        return given
+
+    def create(self, cwd: Path | None, worktree: Any = None, options: dict[str, Any] | None = None) -> Controller:
         """A new session in *cwd*, started as the terminal interface starts one: whether the folder's AGENTS.md and
         skills are loaded follows whether it is trusted, and a folder nobody has decided about is asked about first
-        (code "needs_trust")."""
+        (code "needs_trust"). *options* may hold a model, a reasoning_effort and instructions for this session: as
+        `--model` and `--effort` do, they leave the defaults of other sessions alone."""
         if self.workbench.config_problem():
             raise ApiError(409, "Fix the invalid configuration in Service health before starting a conversation.")
+        overrides = self.options(cwd, options or {})
+        instructions = overrides.pop("instructions", None)
         session.sync_catalog_later()                 # a server stays up for days; a start is not often enough
         if cwd is not None and session.trust(cwd) is None:
             raise ApiError(409, "Do you trust the files in this folder?", "needs_trust",
@@ -817,9 +842,10 @@ class Hub:
             base = str(worktree.get("base") or "")
             target = gitflow.new_worktree(cwd, worktree.get("branch"), base)
             d = session.create(target, interactive=True, worktree={"project": cwd, "branch": worktree["branch"],
-                                                                   "base": base}, web=True)
+                                                                   "base": base}, web=True, overrides=overrides,
+                               instructions=instructions)
         else:
-            d = session.create(cwd, interactive=True, web=True)
+            d = session.create(cwd, interactive=True, web=True, overrides=overrides, instructions=instructions)
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
@@ -1257,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                 snapshots.warm_async(hub.folder(data["cwd"]))
             return {"ok": True}
         if parts == ["api", "sessions"]:
-            return {"id": hub.create(hub.location(data), data.get("worktree")).dir.name}
+            return {"id": hub.create(hub.location(data), data.get("worktree"), data).dir.name}
         if parts == ["api", "projects"]:
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
         if parts == ["api", "additional-directories"]:

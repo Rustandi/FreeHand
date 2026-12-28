@@ -667,8 +667,8 @@ class _StallWatch:
             raise self.error() from None
 
 
-def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
-    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None))
+def _abortable_opener(tracker: _SocketTracker, line: _auth.Line | None = None) -> urllib.request.OpenerDirector:
+    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None), line=line)
 
 
 class _TrackedNetStream:
@@ -716,9 +716,10 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
     if not req.has_header("User-agent"):
         req.add_header("User-Agent", agent.user_agent)
+    line = getattr(agent, "line", None)
     try:
         with _SocketTracker(agent) as tracker:
-            with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
+            with _abortable_opener(tracker, line).open(req, timeout=response_timeout(agent)) as resp:
                 agent._response_started = True
                 agent._resp = resp
                 try:
@@ -726,12 +727,16 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
                             with _StallWatch(tracker, stall_timeout(agent)) as watch:
-                                return read_stream(watch.lines(resp))
+                                out = read_stream(watch.lines(resp))
                         except StreamFailure as exc:
                             if exc.retry_after is None:
                                 exc.retry_after = _retry_after(resp.headers)
                             raise
-                    return json.loads(resp.read().decode("utf-8"))
+                    else:
+                        out = json.loads(resp.read().decode("utf-8"))
+                    if line is not None:
+                        line.keep(resp)
+                    return out
                 finally:
                     agent._resp = None
     except urllib.error.HTTPError as exc:
@@ -739,6 +744,9 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
             exc.close()
             raise HTTPStatusError(exc.code, _REDIRECT_ERROR) from None
         raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
+    finally:
+        if line is not None:
+            line.release()
 
 
 # ----------------------------------------------------------------------------------------------------------------- #

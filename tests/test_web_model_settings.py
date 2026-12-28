@@ -188,6 +188,21 @@ def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client,
     assert not chrome_page.eval("Boolean(document.querySelector('#dialog nav button[data-tab=connections]'))")
 
 
+def test_the_login_shell_can_be_turned_off_and_on_again(client, chrome_page):
+    start(chrome_page, client, wb.create(client))
+    switch = "document.querySelector('[data-section=limits] [role=switch][aria-label=\"Login shell\"]')"
+    for on in (False, True):
+        chrome_page.eval("void openSettings('defaults')")
+        chrome_page.wait_for(f"{switch}?.getAttribute('aria-checked') === '{str(not on).lower()}'")
+        chrome_page.eval(f"document.querySelector('[data-section=limits] details').open = true; {switch}.click(); "
+                         "document.querySelectorAll('.toast').forEach(t => t.remove()); "
+                         "[...document.querySelectorAll('[data-section=limits] button')]"
+                         ".find(b => b.textContent === 'Save').click()")
+        chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Saved'))")
+        assert session.read_settings().get("bash_login") is (None if on else False)
+        chrome_page.eval("document.querySelector('#dialog')?.close?.()")
+
+
 @pytest.mark.parametrize("values", [
     {"auth": "invalid"}, {"auth": True}, {"api_key_env": "not a variable"}, {"api_key_env": 42},
 ])

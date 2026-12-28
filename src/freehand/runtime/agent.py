@@ -206,6 +206,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "bash_login": True,
     "cache_keepalive_s": 240,
     "cache_keepalive_max": None,
     "tool_output_max_chars": 40000,
@@ -244,6 +245,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "bash_login": "run commands in a login shell (bash -lc), which reads your profile (PATH, exported variables) "
+                      "each time; false = bash -c, which starts sooner and has the environment of Freehand itself",
         "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after the "
                              "last request began, so that a wait longer than the cache's five-minute lifetime does "
                              "not make the next call write the whole context again; null or 0 = never",
@@ -274,9 +277,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root", *, interactive: bool = True) -> list[dict[str, Any]]:
+def tool_specs(user: str = "root", *, interactive: bool = True, login: bool = True) -> list[dict[str, Any]]:
     """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
-    specs = _tool_specs(user)
+    specs = _tool_specs(user, "-lc" if login else "-c")
     if not interactive:
         return specs
     params = specs[0]["parameters"]
@@ -301,15 +304,16 @@ def tool_specs(user: str = "root", *, interactive: bool = True) -> list[dict[str
     return specs
 
 
-def _tool_specs(user: str) -> list[dict[str, Any]]:
+def _tool_specs(user: str, flag: str) -> list[dict[str, Any]]:
     return [
     {
         "type": "function",
         "name": "bash",
         "description": (
-            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
-            "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            f"Run a bash command (bash {flag}) as {user} in the workdir from config.json. Returns combined "
+            "stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from "
+            "config.json). For a job that should keep running, "
+            "start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
         ),
         "parameters": {
             "type": "object",
@@ -775,6 +779,7 @@ class Agent:
         self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
+        self.line = _auth.Line()                       # the HTTPS connection the calls of one turn share
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
@@ -806,8 +811,13 @@ class Agent:
         self._interactive = True
 
     @property
+    def bash_login(self) -> bool:
+        """Whether commands run in a login shell: the setting, on unless it was turned off."""
+        return self.cfg.get("bash_login") is not False
+
+    @property
     def tools(self) -> list[dict[str, Any]]:
-        specs = tool_specs(self.user, interactive=self._interactive)
+        specs = tool_specs(self.user, interactive=self._interactive, login=self.bash_login)
         if self._interactive and self.user_input is not None:
             specs.append(self.user_input.spec)
         return specs
@@ -954,6 +964,8 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            if data.get("bash_login") is not None and type(data["bash_login"]) is not bool:
+                raise ValueError("bash_login must be true or false")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -1689,8 +1701,8 @@ class Agent:
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            env = _osutil.bash_env(env)
-            argv = _osutil.bash_argv(shell, cmd, env)
+            env = _osutil.bash_env(env, shell, self.bash_login)
+            argv = _osutil.bash_argv(shell, cmd, env, self.bash_login)
             p = _osutil.popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
                               stdin=subprocess.DEVNULL, env=env)
             with self._cancel_lock:
@@ -1877,7 +1889,10 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            try:
+                status, summary = self.run_turn(interactive=False)
+            finally:
+                self.line.close()
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -1938,6 +1953,8 @@ class Agent:
                 # from here after that would put this process's older transcript over that turn's.
                 (on_cancel or self.interrupted)()
                 raise
+            finally:
+                self.line.close()
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":

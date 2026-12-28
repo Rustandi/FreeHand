@@ -37,6 +37,7 @@ replaced by defaults and never written over.
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
+| `bash_login` | boolean | `true` | run the model's commands in a login shell (`bash -lc`), which reads your shell profile each time; `false` uses `bash -c` (see [Login shell](#login-shell)) |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
 | `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
@@ -50,6 +51,17 @@ replaced by defaults and never written over.
 
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
+
+### Login shell
+
+The model's commands run in `bash -lc`. The profile it reads (`~/.bash_profile` or `~/.profile`, and the system's) is
+often what puts tools on `PATH`, above all when the desktop app was not started from a terminal. It also takes time
+before every command: about 150 ms with Git Bash on Windows, more if your own profile is slow.
+
+`"bash_login": false`, or **Settings → General → Commands and network → Login shell**, runs them in `bash -c` with the
+environment Freehand itself was started with. Turn it off only if the tools you need are found without the profile;
+functions and variables that it defines are then missing. The model is told which of the two it has. The setting is for
+new conversations; commands you type yourself with `!` always run in a login shell.
 
 ### Models settings (web and desktop)
 

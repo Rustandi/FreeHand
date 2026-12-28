@@ -41,7 +41,11 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
-USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
+# Then what the program that started a session said for it alone (`instructions` of POST /api/sessions). In the system
+# prompt and not the first message, so that it holds however the transcript is edited or compacted.
+INSTRUCTIONS_NOTE = "\n## Instructions for this conversation\n\n{}\n"
+USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "bash_login",
+                 "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning", "image_max_bytes",
@@ -757,8 +761,24 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     return config
 
 
+def effort_problem(cwd: Path, overrides: dict[str, Any]) -> tuple[str, list[str]] | None:
+    """Why a session started in *cwd* now cannot have the reasoning effort in *overrides*, in words for the person, and
+    the efforts it can have. None when nothing is wrong: new_config() alone would quietly take the nearest one."""
+    effort = overrides.get("reasoning_effort")
+    if not effort:
+        return None
+    probe = new_config(cwd, interactive=False,
+                       overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
+    offered = model_efforts(probe)
+    if effort in offered:
+        return None
+    return (f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
+            f"The reasoning effort of {probe.get('model')} cannot be set."), offered
+
+
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           instructions: str | None = None) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -769,7 +789,9 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
-    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
+    prompt += INTERACTIVE_NOTE if interactive else ""
+    prompt += INSTRUCTIONS_NOTE.format(instructions.strip()) if instructions else ""
+    (d / "prompt.md").write_text(prompt, encoding="utf-8", newline="\n")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
@@ -1227,11 +1249,12 @@ def project_files(cwd: Path) -> list[Path]:
     return found
 
 
-def environment(cwd: Path) -> str:
+def environment(cwd: Path, login: bool = True) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
     shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
+    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})",
+             f"shell: {shell} (commands run in bash {'-lc' if login else '-c'})",
              f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
@@ -1344,12 +1367,13 @@ def _model_invocation(value: str | None) -> bool:
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
-                  mcp_names: list[str] | None = None) -> str:
+                  mcp_names: list[str] | None = None, login: bool = True) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
-    folder the person does not trust, whose AGENTS.md and skills are then left out.
+    folder the person does not trust, whose AGENTS.md and skills are then left out; *login* is the session's
+    `bash_login`.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
-    parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
+    parts = [f"<environment>\n{environment(cwd, login)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
             (f, "project_instructions") for f in (project_files(cwd) if project else [])]:
