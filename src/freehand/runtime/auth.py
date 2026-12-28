@@ -18,6 +18,8 @@ import importlib.util
 import json
 import os
 import secrets
+import selectors
+import ssl
 import threading
 import time
 import urllib.error
@@ -117,8 +119,107 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def api_opener(*, track: Callable[[Any], Any] | None = None,
-               check_cancel: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
+class Line:
+    """The connection of one conversation's model calls, left open from one call of a turn to the next. urllib opens
+    one for each request, which takes two round trips more before the request is even sent: 400 of 680 ms where the
+    service is 190 ms away. For calls made one after another; close() it when the turn is over.
+
+    HTTPS only: a server on this machine is near enough, and one that serves a connection at a time would keep every
+    other client waiting for as long as this one is open."""
+
+    IDLE_S = 45.0                    # not used after this long: services and proxies close idle ones from 60 s on
+    END_S = 0.05                     # how long the end of a body may take to follow the reply's last event
+
+    def __init__(self) -> None:
+        self.context: ssl.SSLContext | None = None                   # reading the trusted certificates takes 10-20 ms
+        self._idle: tuple[Any, http.client.HTTPConnection, float] | None = None
+        self._busy: tuple[Any, http.client.HTTPConnection] | None = None
+
+    @staticmethod
+    def takes(req: urllib.request.Request) -> bool:
+        return req.type == "https"
+
+    def open(self, new: Callable[..., http.client.HTTPConnection], req: urllib.request.Request,
+             track: Callable[[Any], Any] | None, check_cancel: Callable[[], None] | None, **args: Any) -> Any:
+        """What urllib's do_open() does, without the `Connection: close`. keep() or release() has to follow."""
+        headers = {name.title(): value for name, value in {**req.headers, **req.unredirected_hdrs}.items()}
+        tunnel = {k: headers.pop(k) for k in ("Proxy-Authorization",) if req._tunnel_host and k in headers}
+        key = (req.type, req.host, req._tunnel_host, tuple(tunnel.values()))
+        conn = self._take(key)
+        while True:
+            reused = conn is not None
+            if conn is None:
+                conn = new(req.host, timeout=req.timeout, **args)
+                if req._tunnel_host:
+                    conn.set_tunnel(req._tunnel_host, headers=tunnel)
+            self._busy = (key, conn)
+            try:
+                if reused:
+                    conn.sock.settimeout(req.timeout)
+                    if track:
+                        track(conn.sock)
+                try:
+                    conn.request(req.get_method(), req.selector, req.data, headers)
+                except OSError as exc:
+                    raise urllib.error.URLError(exc) from exc
+                resp = conn.getresponse()
+            except Exception as exc:
+                self.release()
+                if check_cancel:
+                    check_cancel()
+                # Closed by the service just as the request went out: nothing was answered, so it is sent once more.
+                if reused and isinstance(getattr(exc, "reason", exc),
+                                         (ConnectionError, ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+                    conn = None
+                    continue
+                raise
+            resp.url, resp.msg = req.get_full_url(), resp.reason     # as do_open() leaves them for urllib's handlers
+            return resp
+
+    def _take(self, key: Any) -> http.client.HTTPConnection | None:
+        idle, self._idle = self._idle, None
+        if idle is None:
+            return None
+        kept_for, conn, since = idle
+        if kept_for == key and time.monotonic() - since < self.IDLE_S:
+            with contextlib.suppress(OSError, ValueError), selectors.DefaultSelector() as selector:
+                selector.register(conn.sock, selectors.EVENT_READ)   # ValueError: cancel() closed it meanwhile
+                if not selector.select(0):           # anything to read now is the service closing it
+                    return conn
+        conn.close()
+        return None
+
+    def keep(self, resp: Any) -> None:
+        """The reply is complete: leave its connection open for the next call, if its body ends here too."""
+        if self._busy is None:
+            return
+        key, conn = self._busy
+        if conn.sock is not None and not resp.isclosed():
+            try:
+                conn.sock.settimeout(self.END_S)
+                resp.read(65536)
+            except (OSError, http.client.HTTPException):
+                pass
+        if conn.sock is None or not resp.isclosed():
+            return
+        conn.auto_open = 0                           # a new one is opened by open(), so that cancel() can cut it
+        self._busy, self._idle = None, (key, conn, time.monotonic())
+
+    def release(self) -> None:
+        """Close the connection of a call that did not end in keep()."""
+        busy, self._busy = self._busy, None
+        if busy is not None:
+            busy[1].close()
+
+    def close(self) -> None:
+        self.release()
+        idle, self._idle, self.context = self._idle, None, None      # certificates may change before the next turn
+        if idle is not None:
+            idle[1].close()
+
+
+def api_opener(*, track: Callable[[Any], Any] | None = None, check_cancel: Callable[[], None] | None = None,
+               line: Line | None = None) -> urllib.request.OpenerDirector:
     """Only the configured endpoint may receive an API request, including its headers and body."""
     def create(*args: Any, **kwargs: Any) -> Any:
         sock = connect_tcp(*args, **kwargs, check_cancel=check_cancel)
@@ -136,17 +237,25 @@ def api_opener(*, track: Callable[[Any], Any] | None = None,
             if track:
                 track(self.sock)
 
+    def send(handler: Any, connection: Any, req: urllib.request.Request, **args: Any) -> Any:
+        if line is not None and line.takes(req):
+            return line.open(connection, req, track, check_cancel, **args)
+        return handler.do_open(connection, req, **args)
+
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any:
-            return self.do_open(_HTTPConn, req)
+            return send(self, _HTTPConn, req)
 
     class _HTTPSHandler(urllib.request.HTTPSHandler):
         def https_open(self, req: urllib.request.Request) -> Any:
             # Only the context: Python 3.12 dropped HTTPSHandler._check_hostname and HTTPSConnection's
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
-            return self.do_open(_HTTPSConn, req, context=self._context)
+            return send(self, _HTTPSConn, req, context=self._context)
 
-    return urllib.request.build_opener(_NoRedirect, _HTTPHandler(), _HTTPSHandler())
+    https = _HTTPSHandler(context=line.context if line is not None else None)
+    if line is not None:
+        line.context = https._context                # None before Python 3.12: there each connection makes its own
+    return urllib.request.build_opener(_NoRedirect, _HTTPHandler(), https)
 
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
