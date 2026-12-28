@@ -1552,13 +1552,9 @@ def main(argv: list[str] | None = None) -> int:
                              "https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
                              "invalid_request", json_run)
     if args.session_effort and not (args.cont or args.resume is not None):
-        probe = session.new_config(cwd, interactive=False,
-                                   overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
-        offered = session.model_efforts(probe)
-        if args.session_effort not in offered:
-            problem = (f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                       f"The reasoning effort of {probe.get('model')} cannot be set.")
-            return startup_error(problem, "invalid_request", json_run)
+        problem = session.effort_problem(cwd, overrides)
+        if problem:
+            return startup_error(problem[0], "invalid_request", json_run)
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
     return run_interactive(cwd, args, overrides)
