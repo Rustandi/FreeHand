@@ -101,11 +101,21 @@ def find_bash() -> str | None:
     return found if found and not _is_wsl_launcher(found) else None
 
 
-def bash_env(env: dict[str, str]) -> dict[str, str]:
+def bash_env(env: dict[str, str], shell: str | None = None, login: bool = True) -> dict[str, str]:
     """The environment for `bash -lc`. Git Bash's login profile changes to $HOME unless CHERE_INVOKING is set, and a
-    command must start in the working directory it was given."""
+    command must start in the working directory it was given.
+
+    Without *login* no profile is read, and on Windows two things only it sets are given here: the directory of
+    *shell* on PATH, where ls and grep are (the bash.exe in Git's bin adds it itself), and a UTF-8 locale, or wc, tr
+    and the like would take text for bytes."""
     if WINDOWS:
         env.setdefault("CHERE_INVOKING", "1")
+        if not login:
+            tools = str(Path(shell).parent) if shell else ""
+            if tools and (Path(tools) / "ls.exe").is_file():
+                env["PATH"] = os.pathsep.join(filter(None, (tools, env.get("PATH"))))
+            if not any(env.get(name) for name in ("LC_ALL", "LC_CTYPE", "LANG")):
+                env["LANG"] = "C.UTF-8"
     return env
 
 
@@ -121,7 +131,8 @@ _ENV_VALUE_MAX = 30000              # Windows: 32767 characters for one variable
 def bash_argv(shell: str, command: str, env: dict[str, str], login: bool = True) -> list[str]:
     """The arguments that make *shell* run *command*; *env* is the environment the shell will be started with.
 
-    POSIX: `bash -lc command`. On Windows the command cannot be an argument: Git Bash reads its command line by
+    POSIX: `bash -lc command`, or `bash -c command` without *login*.
+    On Windows the command cannot be an argument: Git Bash reads its command line by
     rules of its own, under which two backslashes inside quotes are one, so `printf 'a\\\\b'` would print a\\b. The
     command travels in the environment instead (in a file when it is too long for that) and bash is told to eval
     it; the variable has left the environment before the command starts."""
